@@ -4,9 +4,15 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderName, HeaderValue, Request, Response, StatusCode};
+use axum::http::{HeaderName, HeaderValue, Request, Response, StatusCode, header};
 use axum::routing::any;
+#[cfg(unix)]
+use http_body_util::BodyExt;
+#[cfg(unix)]
+use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tracing::debug;
 
@@ -78,7 +84,14 @@ fn connection_header_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
         .collect()
 }
 
-async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> Response<Body> {
+async fn proxy_handler(State(state): State<ProxyState>, mut req: Request<Body>) -> Response<Body> {
+    #[cfg(unix)]
+    if req.headers().contains_key(header::UPGRADE)
+        && let Some(sock_path) = state.backend.upgrade_socket_path()
+    {
+        return handle_inbound_upgrade(&state.task_id, &sock_path, &mut req).await;
+    }
+
     let method = req.method().to_string();
     let path_and_query = req
         .uri()
@@ -135,6 +148,108 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
         Err(err) => Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .body(Body::from(format!("shim proxy error: {err}")))
+            .unwrap(),
+    }
+}
+
+#[cfg(unix)]
+async fn handle_inbound_upgrade(
+    task_id: &str,
+    sock_path: &std::path::Path,
+    req: &mut Request<Body>,
+) -> Response<Body> {
+    let client_upgrade = hyper::upgrade::on(&mut *req);
+
+    let stream = match UnixStream::connect(sock_path).await {
+        Ok(s) => s,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(format!("workerd socket connect error: {e}")))
+                .unwrap();
+        }
+    };
+
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(format!("workerd upgrade handshake error: {e}")))
+                .unwrap();
+        }
+    };
+    tokio::spawn(async move {
+        if let Err(e) = conn.with_upgrades().await {
+            debug!("inbound upgrade connection ended: {e}");
+        }
+    });
+
+    let pq = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let mut builder = hyper::Request::builder()
+        .method(req.method().clone())
+        .uri(pq)
+        .header("x-workerd-task-id", task_id);
+
+    for (k, v) in req.headers() {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("x-workerd-task-id") {
+            continue;
+        }
+        if is_hop_by_hop_header(name)
+            && !name.eq_ignore_ascii_case("connection")
+            && !name.eq_ignore_ascii_case("upgrade")
+        {
+            continue;
+        }
+        builder = builder.header(k, v);
+    }
+
+    let Ok(upstream_req) = builder.body(Body::empty()) else {
+        return Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::from("invalid upgrade request"))
+            .unwrap();
+    };
+
+    match sender.send_request(upstream_req).await {
+        Ok(mut resp) if resp.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            let mut out = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+            for (k, v) in resp.headers() {
+                out = out.header(k, v);
+            }
+            let upstream_upgrade = hyper::upgrade::on(&mut resp);
+            let tid = task_id.to_string();
+            tokio::spawn(async move {
+                match tokio::try_join!(client_upgrade, upstream_upgrade) {
+                    Ok((client_io, upstream_io)) => {
+                        let mut c = TokioIo::new(client_io);
+                        let mut u = TokioIo::new(upstream_io);
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                    }
+                    Err(e) => debug!(task_id = %tid, "inbound upgrade bridge error: {e}"),
+                }
+            });
+            out.body(Body::empty()).unwrap()
+        }
+        Ok(resp) => {
+            let mut out = Response::builder().status(resp.status());
+            for (k, v) in resp.headers() {
+                if !is_hop_by_hop_header(k.as_str()) {
+                    out = out.header(k, v);
+                }
+            }
+            out.body(Body::new(resp.into_body().map_err(std::io::Error::other)))
+                .unwrap()
+        }
+        Err(e) => Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::from(format!("workerd upgrade error: {e}")))
             .unwrap(),
     }
 }

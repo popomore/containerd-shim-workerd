@@ -99,12 +99,7 @@ export class OutboundProxy extends WorkerEntrypoint {
     const headers = new Headers(request.headers);
     headers.set("x-workerd-task-id", taskId);
     headers.set("x-workerd-target-url", request.url);
-    const hasBody = request.method !== "GET" && request.method !== "HEAD";
-    const proxyReq = new Request("http://shim-outbound/", {
-      method: request.method,
-      headers,
-      body: hasBody ? request.body : undefined,
-    });
+    const proxyReq = new Request("http://shim-outbound/", new Request(request, { headers }));
     return this.env.SHIM_OUTBOUND.fetch(proxyReq);
   }
 }
@@ -257,11 +252,7 @@ export default {
     try {
       const forwardedHeaders = new Headers(request.headers);
       forwardedHeaders.delete("x-workerd-task-id");
-      const forwardedReq = new Request(request.url, {
-        method: request.method,
-        headers: forwardedHeaders,
-        body: request.body,
-      });
+      const forwardedReq = new Request(request, { headers: forwardedHeaders });
       const resp = await worker.getEntrypoint().fetch(forwardedReq);
       emitLog(taskId, "info", `${request.method} ${url.pathname} -> ${resp.status}`);
       return resp;

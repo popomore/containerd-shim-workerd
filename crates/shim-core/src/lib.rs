@@ -1,6 +1,7 @@
 pub mod bundle;
 pub mod error;
 pub mod logs;
+pub mod netns;
 pub mod outbound;
 pub mod proxy;
 pub mod task;
@@ -16,6 +17,7 @@ use tracing::{info, warn};
 use crate::bundle::{TaskBundleMeta, load_oci_bundle};
 use crate::error::{Result, ShimError};
 use crate::logs::{LogEntry, LogRouter};
+use crate::outbound::OutboundPoolRegistry;
 use crate::proxy::spawn_task_proxy;
 use crate::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
 use crate::workerd::{CrashPolicy, WorkerRegistration, WorkerdBackend};
@@ -50,6 +52,7 @@ pub struct SharedShimEngine {
     config: EngineConfig,
     tasks: TaskStore,
     logs: LogRouter,
+    outbound_pools: OutboundPoolRegistry,
     backend: Arc<dyn WorkerdBackend>,
 }
 
@@ -59,6 +62,7 @@ impl SharedShimEngine {
             config,
             tasks: TaskStore::new(),
             logs,
+            outbound_pools: OutboundPoolRegistry::new(),
             backend,
         }
     }
@@ -221,6 +225,7 @@ impl SharedShimEngine {
         if let Some(tx) = shutdown {
             let _ = tx.send(());
         }
+        self.outbound_pools.evict(id).await;
         self.logs.close_fifos(id).await;
         if let Err(e) = self.backend.evict_worker(id).await {
             warn!(task_id = %id, "evict_worker during kill failed: {e}");
@@ -250,6 +255,7 @@ impl SharedShimEngine {
             rec.snapshot()
         };
 
+        self.outbound_pools.evict(id).await;
         self.backend.unlink_assets(id);
         self.logs.remove_task(id).await;
         self.tasks.emit(TaskEvent::Deleted { id: id.to_string() });
@@ -278,6 +284,10 @@ impl SharedShimEngine {
 
     pub fn task_store(&self) -> TaskStore {
         self.tasks.clone()
+    }
+
+    pub fn outbound_pools(&self) -> OutboundPoolRegistry {
+        self.outbound_pools.clone()
     }
 
     pub async fn set_task_netns(&self, id: &str, netns_path: Option<String>) {
@@ -501,28 +511,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolv_conf_and_dns_candidates_follow_k8s_ndots() {
-        let conf = crate::outbound::parse_resolv_conf(
-            "# k8s resolv.conf\nnameserver 10.245.0.10\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n",
-        );
-        assert_eq!(
-            conf.nameservers,
-            vec!["10.245.0.10".parse::<std::net::IpAddr>().unwrap()]
-        );
-        assert_eq!(conf.ndots, 5);
-        let cands = crate::outbound::build_dns_candidates("schevia", &conf);
-        assert_eq!(cands[0], "schevia.default.svc.cluster.local");
-        assert_eq!(cands.last().map(String::as_str), Some("schevia"));
+    #[tokio::test]
+    async fn hickory_pod_resolver_parses_resolv_conf_and_hosts() {
+        let dir = std::env::temp_dir().join(format!("workerd-dns-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolv_path = dir.join("resolv.conf");
+        let hosts_path = dir.join("hosts");
+        std::fs::write(
+            &resolv_path,
+            "nameserver 10.245.0.10\nsearch default.svc.cluster.local svc.cluster.local\noptions ndots:5\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &hosts_path,
+            "127.0.0.1 localhost\n10.244.0.42 my-pod.default.svc.cluster.local my-pod\n",
+        )
+        .unwrap();
 
-        let fqdn = crate::outbound::build_dns_candidates(
-            "schevia.homelab-schevia.svc.cluster.local",
-            &conf,
-        );
+        let resolver = crate::outbound::build_pod_resolver(&crate::task::TaskNetworkContext {
+            netns_path: None,
+            resolv_conf_path: Some(resolv_path),
+            hosts_path: Some(hosts_path),
+        });
+        let lookup = resolver.lookup_ip("my-pod.").await.unwrap();
+        let ips: Vec<std::net::IpAddr> = lookup.iter().collect();
         assert_eq!(
-            fqdn[0],
-            "schevia.homelab-schevia.svc.cluster.local.default.svc.cluster.local"
+            ips,
+            vec!["10.244.0.42".parse::<std::net::IpAddr>().unwrap()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

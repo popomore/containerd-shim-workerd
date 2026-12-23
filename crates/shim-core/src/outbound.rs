@@ -1,64 +1,445 @@
-//! Pod-aware outbound HTTP/HTTPS proxy (`globalOutbound`) listening on a Unix Domain Socket.
+//! Pod-aware outbound HTTP/HTTPS/WebSocket proxy (`globalOutbound`) over Unix Domain Socket.
 //!
-//! Dynamic Workers inside the shared `workerd` process forward `fetch()` calls to
-//! `<runtime_dir>/outbound.sock` via `OutboundProxy`. This module resolves DNS using
-//! the Pod's mounted `/etc/resolv.conf` (CoreDNS + namespace search domains) and opens
-//! upstream TCP/TLS connections inside the Pod's CNI Network Namespace (`setns`),
-//! preserving Pod source IP attribution and Kubernetes `NetworkPolicy` egress rules.
+//! Architecture:
+//! - **DNS**: Standard [`hickory_resolver::Resolver`] backed by [`PodNetnsRuntimeProvider`],
+//!   parsing each Pod's mounted `/etc/resolv.conf` (CoreDNS, `search` domains, `ndots`, EDNS,
+//!   LRU response cache, automatic UDP -> TCP `:53` fallback on `TC=1`) and `/etc/hosts`.
+//! - **Socket Isolation**: All UDP/TCP sockets are created via [`crate::netns`], a dedicated
+//!   RAII factory thread that enters the Pod's CNI NetNS only for the microsecond `socket()` /
+//!   `bind()` syscall and strictly restores the host NetNS via `Drop`, while `connect().await`
+//!   runs asynchronously on Tokio.
+//! - **Connection Pooling**: Each active Pod owns a [`hyper_util::client::legacy::Client`]
+//!   pooling Keep-Alive HTTP/1.1 and multiplexed ALPN HTTP/2 TLS connections, evicted on `Kill`.
+//! - **WebSocket Upgrade**: Requests carrying `Upgrade` (`101 Switching Protocols`) are bridged
+//!   bidirectionally via `hyper::upgrade::on` + `tokio::io::copy_bidirectional`.
 
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
+use axum::http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri, header};
 use axum::routing::any;
+use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
+use hickory_resolver::net::runtime::{RuntimeProvider, TokioHandle, TokioTime};
+use hickory_resolver::proto::rr::Name;
+use hickory_resolver::{Hosts, Resolver};
 use http_body_util::BodyExt;
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
-use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::RwLock;
 use tokio_rustls::TlsConnector;
+use tower_service::Service;
 use tracing::{debug, warn};
 
-use crate::error::{Result, ShimError};
-use crate::task::TaskStore;
+#[cfg(unix)]
+use crate::error::Result;
+use crate::task::{TaskNetworkContext, TaskStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone)]
-struct OutboundState {
-    tasks: TaskStore,
-}
+fn tls_connector(allow_h2: bool) -> TlsConnector {
+    static H2_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static H1_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
-fn tls_connector() -> TlsConnector {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    let cfg = CONFIG.get_or_init(|| {
+    let build = |alpn: Vec<Vec<u8>>| {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("valid TLS protocol versions")
             .with_root_certificates(root_store)
             .with_no_client_auth();
+        config.alpn_protocols = alpn;
         Arc::new(config)
-    });
+    };
+
+    let cfg = if allow_h2 {
+        H2_CONFIG.get_or_init(|| build(vec![b"h2".to_vec(), b"http/1.1".to_vec()]))
+    } else {
+        H1_CONFIG.get_or_init(|| build(vec![b"http/1.1".to_vec()]))
+    };
     TlsConnector::from(Arc::clone(cfg))
 }
 
-/// Spawns the Pod-aware outbound HTTP/HTTPS proxy on `socket_path` (mode `0600`).
+/// Custom `hickory-resolver` runtime provider that creates UDP and TCP DNS sockets
+/// inside a Pod's CNI Network Namespace via [`crate::netns`].
+#[derive(Clone)]
+pub struct PodNetnsRuntimeProvider {
+    handle: TokioHandle,
+    netns_path: Option<PathBuf>,
+}
+
+impl PodNetnsRuntimeProvider {
+    pub fn new(netns_path: Option<PathBuf>) -> Self {
+        Self {
+            handle: TokioHandle::default(),
+            netns_path,
+        }
+    }
+}
+
+impl RuntimeProvider for PodNetnsRuntimeProvider {
+    type Handle = TokioHandle;
+    type Timer = TokioTime;
+    type Udp = UdpSocket;
+    type Tcp = AsyncIoTokioAsStd<TcpStream>;
+
+    fn create_handle(&self) -> Self::Handle {
+        self.handle.clone()
+    }
+
+    fn connect_tcp(
+        &self,
+        server_addr: SocketAddr,
+        bind_addr: Option<SocketAddr>,
+        wait_for: Option<Duration>,
+    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
+        let netns = self.netns_path.clone();
+        Box::pin(async move {
+            let socket = crate::netns::new_tcp_socket(netns.as_deref(), server_addr.is_ipv6())?;
+            if let Some(bind_addr) = bind_addr {
+                socket.bind(bind_addr)?;
+            }
+            socket.set_nodelay(true)?;
+            let wait = wait_for.unwrap_or(Duration::from_secs(5));
+            match tokio::time::timeout(wait, socket.connect(server_addr)).await {
+                Ok(Ok(stream)) => Ok(AsyncIoTokioAsStd(stream)),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DNS TCP connect timed out",
+                )),
+            }
+        })
+    }
+
+    fn bind_udp(
+        &self,
+        local_addr: SocketAddr,
+        _server_addr: SocketAddr,
+    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
+        let res = crate::netns::bind_udp_socket(self.netns_path.as_deref(), local_addr);
+        Box::pin(std::future::ready(res))
+    }
+}
+
+/// Parses a Unix `/etc/resolv.conf` file cross-platform using the standard `resolv-conf` crate.
+pub fn parse_resolv_conf_bytes(data: &[u8]) -> Option<(ResolverConfig, ResolverOpts)> {
+    let (parsed, _) = resolv_conf::Config::parse_with_errors(data);
+    let nameservers: Vec<NameServerConfig> = parsed
+        .nameservers
+        .iter()
+        .map(|ip| NameServerConfig::udp_and_tcp(ip.into()))
+        .collect();
+    if nameservers.is_empty() {
+        return None;
+    }
+    let domain = parsed
+        .get_system_domain()
+        .and_then(|d| Name::from_str(d.as_str()).ok());
+    let search: Vec<Name> = parsed
+        .get_last_search_or_domain()
+        .filter(|s| *s != "--")
+        .filter_map(|s| Name::from_str_relaxed(s).ok())
+        .collect();
+    let config = ResolverConfig::from_parts(domain, search, nameservers);
+    let mut opts = ResolverOpts::default();
+    opts.ndots = parsed.ndots as usize;
+    opts.timeout = Duration::from_secs(u64::from(parsed.timeout));
+    opts.attempts = parsed.attempts as usize;
+    opts.edns0 = parsed.edns0;
+    opts.ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+    Some((config, opts))
+}
+
+/// Builds a standard `hickory-resolver` instance from a Pod's `/etc/resolv.conf` and `/etc/hosts`.
+pub fn build_pod_resolver(ctx: &TaskNetworkContext) -> Resolver<PodNetnsRuntimeProvider> {
+    let netns = ctx
+        .netns_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let provider = PodNetnsRuntimeProvider::new(netns);
+
+    let (config, opts) = ctx
+        .resolv_conf_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|bytes| parse_resolv_conf_bytes(&bytes))
+        .or_else(|| hickory_resolver::system_conf::read_system_conf().ok())
+        .unwrap_or_else(|| (ResolverConfig::default(), ResolverOpts::default()));
+
+    let mut builder = Resolver::builder_with_config(config, provider);
+    *builder.options_mut() = opts;
+    let mut resolver = builder.build().expect("build hickory resolver");
+
+    if let Some(hosts_path) = ctx.hosts_path.as_deref()
+        && let Ok(file) = std::fs::File::open(hosts_path)
+    {
+        let mut hosts = Hosts::default();
+        if hosts.read_hosts_conf(file).is_ok() {
+            resolver.set_hosts(Arc::new(hosts));
+        }
+    }
+
+    resolver
+}
+
+/// Transport stream supporting both plain HTTP and TLS (HTTP/1.1 + ALPN HTTP/2) for `hyper-util`.
+pub enum MaybeTlsStream {
+    Plain(TokioIo<TcpStream>),
+    Tls(Box<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>>),
+}
+
+impl hyper::rt::Read for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl hyper::rt::Write for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+impl Connection for MaybeTlsStream {
+    fn connected(&self) -> Connected {
+        match self {
+            Self::Plain(_) => Connected::new(),
+            Self::Tls(tls) => {
+                let (_, session) = tls.inner().get_ref();
+                if session.alpn_protocol() == Some(b"h2") {
+                    Connected::new().negotiated_h2()
+                } else {
+                    Connected::new()
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PodNetnsConnector {
+    netns_path: Option<PathBuf>,
+    resolver: Arc<Resolver<PodNetnsRuntimeProvider>>,
+}
+
+impl PodNetnsConnector {
+    async fn resolve_addrs(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let lookup = self
+            .resolver
+            .lookup_ip(host)
+            .await
+            .map_err(|e| io::Error::other(format!("dns lookup failed for '{host}': {e}")))?;
+        let addrs: Vec<SocketAddr> = lookup.iter().map(|ip| SocketAddr::new(ip, port)).collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no addresses resolved for '{host}'"),
+            ));
+        }
+        Ok(addrs)
+    }
+
+    async fn connect_tcp(&self, host: &str, port: u16) -> io::Result<TcpStream> {
+        let addrs = self.resolve_addrs(host, port).await?;
+        let mut last_err = None;
+        for addr in addrs {
+            let sock =
+                match crate::netns::new_tcp_socket(self.netns_path.as_deref(), addr.is_ipv6()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+            let _ = sock.set_nodelay(true);
+            match tokio::time::timeout(CONNECT_TIMEOUT, sock.connect(addr)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {
+                    last_err = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("connect timeout to {addr}"),
+                    ));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("no target addresses")))
+    }
+}
+
+impl Service<Uri> for PodNetnsConnector {
+    type Response = MaybeTlsStream;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let this = self.clone();
+        Box::pin(async move {
+            let scheme = dst.scheme_str().unwrap_or("http");
+            let use_tls = match scheme {
+                "http" => false,
+                "https" => true,
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unsupported scheme: {other}"),
+                    ));
+                }
+            };
+            let host_raw = dst
+                .host()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "URI missing host"))?;
+            let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+            let port = dst.port_u16().unwrap_or(if use_tls { 443 } else { 80 });
+
+            let tcp = this.connect_tcp(host, port).await?;
+            if use_tls {
+                let server_name = ServerName::try_from(host.to_string())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                let tls = tls_connector(true)
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(io::Error::other)?;
+                Ok(MaybeTlsStream::Tls(Box::new(TokioIo::new(tls))))
+            } else {
+                Ok(MaybeTlsStream::Plain(TokioIo::new(tcp)))
+            }
+        })
+    }
+}
+
+pub struct PodOutboundPool {
+    connector: PodNetnsConnector,
+    client: Client<PodNetnsConnector, Body>,
+}
+
+impl PodOutboundPool {
+    pub fn new(ctx: &TaskNetworkContext) -> Self {
+        let netns_path = ctx
+            .netns_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let resolver = Arc::new(build_pod_resolver(ctx));
+        let connector = PodNetnsConnector {
+            netns_path,
+            resolver,
+        };
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(8)
+            .build(connector.clone());
+        Self { connector, client }
+    }
+}
+
+/// Registry of per-Pod pooled HTTP clients and `hickory-resolver` instances,
+/// evicted immediately when a Pod stops or is deleted.
+#[derive(Clone, Default)]
+pub struct OutboundPoolRegistry {
+    pools: Arc<RwLock<HashMap<String, Arc<PodOutboundPool>>>>,
+}
+
+impl OutboundPoolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get_or_create(
+        &self,
+        task_id: &str,
+        ctx: &TaskNetworkContext,
+    ) -> Arc<PodOutboundPool> {
+        if let Some(existing) = self.pools.read().await.get(task_id) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.pools.write().await;
+        Arc::clone(
+            guard
+                .entry(task_id.to_string())
+                .or_insert_with(|| Arc::new(PodOutboundPool::new(ctx))),
+        )
+    }
+
+    pub async fn evict(&self, task_id: &str) {
+        self.pools.write().await.remove(task_id);
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+struct OutboundState {
+    tasks: TaskStore,
+    pools: OutboundPoolRegistry,
+}
+
+/// Spawns the Pod-aware outbound HTTP/HTTPS/WebSocket proxy on `socket_path` (mode `0600`).
 #[cfg(unix)]
-pub async fn spawn_outbound_proxy(socket_path: PathBuf, tasks: TaskStore) -> Result<()> {
+pub async fn spawn_outbound_proxy(
+    socket_path: PathBuf,
+    tasks: TaskStore,
+    pools: OutboundPoolRegistry,
+) -> Result<()> {
     let _ = fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
@@ -66,7 +447,7 @@ pub async fn spawn_outbound_proxy(socket_path: PathBuf, tasks: TaskStore) -> Res
     let app = Router::new()
         .route("/", any(outbound_handler))
         .route("/{*path}", any(outbound_handler))
-        .with_state(OutboundState { tasks });
+        .with_state(OutboundState { tasks, pools });
 
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
@@ -76,9 +457,13 @@ pub async fn spawn_outbound_proxy(socket_path: PathBuf, tasks: TaskStore) -> Res
     Ok(())
 }
 
-fn is_hop_by_hop(name: &str) -> bool {
+fn is_hop_by_hop(name: &str, preserve_upgrade: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if preserve_upgrade && matches!(lower.as_str(), "connection" | "upgrade") {
+        return false;
+    }
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        lower.as_str(),
         "connection"
             | "keep-alive"
             | "proxy-authenticate"
@@ -90,9 +475,10 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
+#[allow(dead_code)]
 async fn outbound_handler(
     State(state): State<OutboundState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
 ) -> Response<Body> {
     let Some(task_id) = req
         .headers()
@@ -121,8 +507,8 @@ async fn outbound_handler(
 
     let scheme = target_uri.scheme_str().unwrap_or("http");
     let use_tls = match scheme {
-        "http" => false,
-        "https" => true,
+        "http" | "ws" => false,
+        "https" | "wss" => true,
         other => {
             return text_response(
                 StatusCode::BAD_REQUEST,
@@ -131,87 +517,54 @@ async fn outbound_handler(
         }
     };
 
-    let Some(host_raw) = target_uri.host() else {
-        return text_response(StatusCode::BAD_REQUEST, "target url missing host");
-    };
-    let host = host_raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    let default_port = if use_tls { 443 } else { 80 };
-    let port = target_uri.port_u16().unwrap_or(default_port);
-
-    let (netns_path, resolv_conf_path) = match state.tasks.get_network_context(&task_id).await {
-        Some(ctx) => ctx,
-        None => {
-            return text_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("unknown task {task_id}"),
-            );
-        }
+    let Some(net_ctx) = state.tasks.get_network_context(&task_id).await else {
+        state.pools.evict(&task_id).await;
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("unknown task {task_id}"),
+        );
     };
 
-    let addrs = match resolve_host(
-        &host,
-        port,
-        netns_path.as_deref(),
-        resolv_conf_path.as_deref(),
-    )
-    .await
-    {
-        Ok(a) if !a.is_empty() => a,
-        Ok(_) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("dns lookup returned no addresses for {host}"),
-            );
-        }
-        Err(e) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("dns lookup failed for {host}: {e}"),
-            );
-        }
-    };
+    let pool = state.pools.get_or_create(&task_id, &net_ctx).await;
 
-    let tcp = match connect_first(&addrs, netns_path.as_deref()).await {
-        Ok(stream) => stream,
-        Err(e) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("outbound connect failed: {e}"),
-            );
-        }
-    };
+    // WebSocket / HTTP Upgrade path (`101 Switching Protocols`)
+    if req.headers().contains_key(header::UPGRADE) {
+        return handle_outbound_upgrade(&task_id, &target_uri, use_tls, &pool.connector, &mut req)
+            .await;
+    }
 
-    let path_and_query = target_uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let host_header = if port == default_port {
-        host_raw.to_string()
+    // Standard pooled HTTP/1.1 & HTTP/2 path
+    let normalized_uri: Uri = if matches!(scheme, "ws" | "wss") {
+        let http_scheme = if use_tls { "https" } else { "http" };
+        let auth = target_uri.authority().map(|a| a.as_str()).unwrap_or("");
+        let pq = target_uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/");
+        format!("{http_scheme}://{auth}{pq}")
+            .parse()
+            .unwrap_or(target_uri)
     } else {
-        format!("{host_raw}:{port}")
+        target_uri
     };
 
-    let mut upstream_req = hyper::Request::builder()
+    let mut builder = Request::builder()
         .method(req.method().clone())
-        .uri(path_and_query)
-        .header("host", host_header);
+        .uri(normalized_uri);
 
     for (k, v) in req.headers() {
         let name = k.as_str();
-        if is_hop_by_hop(name)
+        if is_hop_by_hop(name, false)
             || name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case("x-workerd-task-id")
             || name.eq_ignore_ascii_case("x-workerd-target-url")
         {
             continue;
         }
-        upstream_req = upstream_req.header(k, v);
+        builder = builder.header(k, v);
     }
 
-    let upstream_req = match upstream_req.body(req.into_body()) {
+    let upstream_req = match builder.body(req.into_body()) {
         Ok(r) => r,
         Err(e) => {
             return text_response(
@@ -221,75 +574,155 @@ async fn outbound_handler(
         }
     };
 
-    let upstream_resp = if use_tls {
-        let server_name = match ServerName::try_from(host.clone()) {
-            Ok(sn) => sn,
-            Err(e) => {
-                return text_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("invalid TLS server name: {e}"),
-                );
-            }
-        };
-        let tls_stream = match tls_connector().connect(server_name, tcp).await {
-            Ok(s) => s,
-            Err(e) => {
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("TLS handshake failed: {e}"),
-                );
-            }
-        };
-        send_http1(TokioIo::new(tls_stream), upstream_req).await
-    } else {
-        send_http1(TokioIo::new(tcp), upstream_req).await
-    };
-
-    match upstream_resp {
+    match pool.client.request(upstream_req).await {
         Ok(resp) => {
-            let mut builder = Response::builder().status(resp.status());
+            let mut out = Response::builder().status(resp.status());
             for (k, v) in resp.headers() {
-                if is_hop_by_hop(k.as_str()) {
+                if is_hop_by_hop(k.as_str(), false) {
                     continue;
                 }
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_str().as_bytes()),
                     HeaderValue::from_bytes(v.as_bytes()),
                 ) {
-                    builder = builder.header(name, val);
+                    out = out.header(name, val);
                 }
             }
-            let body = Body::new(resp.into_body().map_err(std::io::Error::other));
-            builder.body(body).unwrap_or_else(|_| {
-                text_response(StatusCode::BAD_GATEWAY, "failed to build response")
-            })
+            let body = Body::new(resp.into_body().map_err(io::Error::other));
+            out.body(body)
+                .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "response build error"))
         }
         Err(e) => {
-            warn!(task_id = %task_id, target = %target_url_str, "outbound request failed: {e}");
+            warn!(task_id = %task_id, target = %target_url_str, "pooled outbound request failed: {e}");
             text_response(StatusCode::BAD_GATEWAY, &format!("outbound error: {e}"))
         }
     }
 }
 
-async fn send_http1<IO>(
-    io: IO,
-    req: hyper::Request<Body>,
-) -> std::result::Result<hyper::Response<hyper::body::Incoming>, String>
-where
-    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| format!("http1 handshake: {e}"))?;
+#[allow(dead_code)]
+async fn handle_outbound_upgrade(
+    task_id: &str,
+    target_uri: &Uri,
+    use_tls: bool,
+    connector: &PodNetnsConnector,
+    req: &mut Request<Body>,
+) -> Response<Body> {
+    let Some(host_raw) = target_uri.host() else {
+        return text_response(StatusCode::BAD_REQUEST, "target url missing host");
+    };
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let default_port = if use_tls { 443 } else { 80 };
+    let port = target_uri.port_u16().unwrap_or(default_port);
+
+    let client_upgrade = hyper::upgrade::on(&mut *req);
+
+    let tcp = match connector.connect_tcp(host, port).await {
+        Ok(s) => s,
+        Err(e) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upgrade connect failed: {e}"),
+            );
+        }
+    };
+
+    let io_stream: MaybeTlsStream = if use_tls {
+        let Ok(server_name) = ServerName::try_from(host.to_string()) else {
+            return text_response(StatusCode::BAD_REQUEST, "invalid TLS server name");
+        };
+        match tls_connector(false).connect(server_name, tcp).await {
+            Ok(tls) => MaybeTlsStream::Tls(Box::new(TokioIo::new(tls))),
+            Err(e) => {
+                return text_response(StatusCode::BAD_GATEWAY, &format!("upgrade TLS failed: {e}"));
+            }
+        }
+    } else {
+        MaybeTlsStream::Plain(TokioIo::new(tcp))
+    };
+
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io_stream).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upgrade handshake failed: {e}"),
+            );
+        }
+    };
     tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            debug!("outbound http1 connection closed: {e}");
+        if let Err(e) = conn.with_upgrades().await {
+            debug!("outbound upgrade connection ended: {e}");
         }
     });
-    sender
-        .send_request(req)
-        .await
-        .map_err(|e| format!("http1 send: {e}"))
+
+    let pq = target_uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let host_header = if port == default_port {
+        host_raw.to_string()
+    } else {
+        format!("{host_raw}:{port}")
+    };
+
+    let mut builder = hyper::Request::builder()
+        .method(req.method().clone())
+        .uri(pq)
+        .header("host", host_header);
+
+    for (k, v) in req.headers() {
+        let name = k.as_str();
+        if is_hop_by_hop(name, true)
+            || name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("x-workerd-task-id")
+            || name.eq_ignore_ascii_case("x-workerd-target-url")
+        {
+            continue;
+        }
+        builder = builder.header(k, v);
+    }
+
+    let Ok(upstream_req) = builder.body(Body::empty()) else {
+        return text_response(StatusCode::BAD_GATEWAY, "upgrade request build error");
+    };
+
+    match sender.send_request(upstream_req).await {
+        Ok(mut resp) if resp.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            let mut out = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+            for (k, v) in resp.headers() {
+                if !is_hop_by_hop(k.as_str(), true) {
+                    out = out.header(k, v);
+                }
+            }
+            let upstream_upgrade = hyper::upgrade::on(&mut resp);
+            let tid = task_id.to_string();
+            tokio::spawn(async move {
+                match tokio::try_join!(client_upgrade, upstream_upgrade) {
+                    Ok((client_io, upstream_io)) => {
+                        let mut c = TokioIo::new(client_io);
+                        let mut u = TokioIo::new(upstream_io);
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                    }
+                    Err(e) => debug!(task_id = %tid, "outbound upgrade bridge error: {e}"),
+                }
+            });
+            out.body(Body::empty()).unwrap()
+        }
+        Ok(resp) => {
+            let mut out = Response::builder().status(resp.status());
+            for (k, v) in resp.headers() {
+                if !is_hop_by_hop(k.as_str(), false) {
+                    out = out.header(k, v);
+                }
+            }
+            out.body(Body::new(resp.into_body().map_err(io::Error::other)))
+                .unwrap()
+        }
+        Err(e) => text_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("upgrade send failed: {e}"),
+        ),
+    }
 }
 
 fn text_response(status: StatusCode, msg: &str) -> Response<Body> {
@@ -298,313 +731,4 @@ fn text_response(status: StatusCode, msg: &str) -> Response<Body> {
         .header("content-type", "text/plain; charset=utf-8")
         .body(Body::from(msg.to_string()))
         .unwrap()
-}
-
-async fn connect_first(addrs: &[SocketAddr], netns_path: Option<&str>) -> Result<TcpStream> {
-    let mut last_err = None;
-    for &addr in addrs {
-        match connect_tcp(addr, netns_path).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| ShimError::Backend("no target addresses".to_string())))
-}
-
-#[cfg(target_os = "linux")]
-async fn connect_tcp(addr: SocketAddr, netns_path: Option<&str>) -> Result<TcpStream> {
-    let Some(netns) = netns_path.filter(|s| !s.is_empty()).map(PathBuf::from) else {
-        return Ok(
-            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-                .await
-                .map_err(|_| ShimError::Backend(format!("connect timeout to {addr}")))??,
-        );
-    };
-
-    let std_stream =
-        tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
-            use std::os::fd::AsRawFd;
-            let file = fs::File::open(&netns)?;
-            let rc = unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let stream = std::net::TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-            stream.set_nonblocking(true)?;
-            Ok(stream)
-        })
-        .await
-        .map_err(|e| ShimError::Backend(format!("netns connect join error: {e}")))??;
-
-    Ok(TcpStream::from_std(std_stream)?)
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn connect_tcp(addr: SocketAddr, _netns_path: Option<&str>) -> Result<TcpStream> {
-    Ok(
-        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| ShimError::Backend(format!("connect timeout to {addr}")))??,
-    )
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ResolvConf {
-    pub nameservers: Vec<IpAddr>,
-    pub search: Vec<String>,
-    pub ndots: usize,
-}
-
-pub(crate) fn parse_resolv_conf(content: &str) -> ResolvConf {
-    let mut nameservers = Vec::new();
-    let mut search = Vec::new();
-    let mut ndots = 1usize;
-
-    for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        match parts.next() {
-            Some("nameserver") => {
-                if let Some(ip_str) = parts.next()
-                    && let Ok(ip) = ip_str.parse::<IpAddr>()
-                {
-                    nameservers.push(ip);
-                }
-            }
-            Some("search" | "domain") => {
-                search.extend(parts.map(|s| s.trim_end_matches('.').to_string()));
-            }
-            Some("options") => {
-                for opt in parts {
-                    if let Some(val) = opt.strip_prefix("ndots:")
-                        && let Ok(n) = val.parse::<usize>()
-                    {
-                        ndots = n;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    ResolvConf {
-        nameservers,
-        search,
-        ndots,
-    }
-}
-
-async fn resolve_host(
-    host: &str,
-    port: u16,
-    netns_path: Option<&str>,
-    resolv_conf_path: Option<&Path>,
-) -> Result<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    if let Some(path) = resolv_conf_path
-        && let Ok(content) = fs::read_to_string(path)
-    {
-        let conf = parse_resolv_conf(&content);
-        if !conf.nameservers.is_empty() {
-            let candidates = build_dns_candidates(host, &conf);
-            for candidate in candidates {
-                for &ns in &conf.nameservers {
-                    let ns_addr = SocketAddr::new(ns, 53);
-                    if let Ok(ips) = dns_query_a_or_aaaa(&candidate, ns_addr, netns_path).await
-                        && !ips.is_empty()
-                    {
-                        return Ok(ips
-                            .into_iter()
-                            .map(|ip| SocketAddr::new(ip, port))
-                            .collect());
-                    }
-                }
-            }
-        }
-    }
-
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-    Ok(resolved)
-}
-
-pub(crate) fn build_dns_candidates(host: &str, conf: &ResolvConf) -> Vec<String> {
-    if host.ends_with('.') {
-        return vec![host.trim_end_matches('.').to_string()];
-    }
-    let dots = host.bytes().filter(|&b| b == b'.').count();
-    let mut out = Vec::new();
-    if dots >= conf.ndots {
-        out.push(host.to_string());
-        for s in &conf.search {
-            out.push(format!("{host}.{s}"));
-        }
-    } else {
-        for s in &conf.search {
-            out.push(format!("{host}.{s}"));
-        }
-        out.push(host.to_string());
-    }
-    out
-}
-
-async fn dns_query_a_or_aaaa(
-    name: &str,
-    nameserver: SocketAddr,
-    netns_path: Option<&str>,
-) -> Result<Vec<IpAddr>> {
-    let mut ips = dns_udp_query(name, 1, nameserver, netns_path).await?;
-    if ips.is_empty() {
-        ips = dns_udp_query(name, 28, nameserver, netns_path).await?;
-    }
-    Ok(ips)
-}
-
-fn build_dns_query_packet(txid: u16, name: &str, qtype: u16) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(64);
-    pkt.extend_from_slice(&txid.to_be_bytes());
-    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, recursion desired
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
-
-    for label in name.trim_end_matches('.').split('.') {
-        if label.is_empty() || label.len() > 63 {
-            continue;
-        }
-        pkt.push(label.len() as u8);
-        pkt.extend_from_slice(label.as_bytes());
-    }
-    pkt.push(0);
-    pkt.extend_from_slice(&qtype.to_be_bytes());
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
-    pkt
-}
-
-pub(crate) fn parse_dns_response(pkt: &[u8], expected_txid: u16) -> Vec<IpAddr> {
-    if pkt.len() < 12 {
-        return Vec::new();
-    }
-    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
-    if txid != expected_txid {
-        return Vec::new();
-    }
-    let rcode = pkt[3] & 0x0f;
-    if rcode != 0 {
-        return Vec::new();
-    }
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-
-    let mut offset = 12usize;
-    for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(pkt, offset) else {
-            return Vec::new();
-        };
-        offset = next + 4; // QTYPE + QCLASS
-        if offset > pkt.len() {
-            return Vec::new();
-        }
-    }
-
-    let mut ips = Vec::new();
-    for _ in 0..ancount {
-        let Some(next) = skip_dns_name(pkt, offset) else {
-            break;
-        };
-        if next + 10 > pkt.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
-        let rdlength = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
-        let rdata_start = next + 10;
-        let rdata_end = rdata_start + rdlength;
-        if rdata_end > pkt.len() {
-            break;
-        }
-        if rtype == 1 && rdlength == 4 {
-            ips.push(IpAddr::V4(Ipv4Addr::new(
-                pkt[rdata_start],
-                pkt[rdata_start + 1],
-                pkt[rdata_start + 2],
-                pkt[rdata_start + 3],
-            )));
-        } else if rtype == 28 && rdlength == 16 {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&pkt[rdata_start..rdata_end]);
-            ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
-        }
-        offset = rdata_end;
-    }
-    ips
-}
-
-fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
-    let mut jumps = 0;
-    while offset < pkt.len() {
-        let len = pkt[offset];
-        if len == 0 {
-            return Some(offset + 1);
-        }
-        if len & 0xc0 == 0xc0 {
-            return (offset + 2 <= pkt.len()).then_some(offset + 2);
-        }
-        offset += 1 + (len as usize);
-        jumps += 1;
-        if jumps > 128 {
-            return None;
-        }
-    }
-    None
-}
-
-async fn dns_udp_query(
-    name: &str,
-    qtype: u16,
-    nameserver: SocketAddr,
-    netns_path: Option<&str>,
-) -> Result<Vec<IpAddr>> {
-    let txid: u16 = (std::process::id() as u16) ^ (name.len() as u16).wrapping_mul(31) ^ qtype;
-    let query = build_dns_query_packet(txid, name, qtype);
-    let netns = netns_path.map(PathBuf::from);
-
-    let resp = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-        #[cfg(target_os = "linux")]
-        if let Some(ref ns_path) = netns
-            && !ns_path.as_os_str().is_empty()
-        {
-            use std::os::fd::AsRawFd;
-            let file = fs::File::open(ns_path)?;
-            let rc = unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = netns;
-
-        let bind_addr = if nameserver.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        let sock = std::net::UdpSocket::bind(bind_addr)?;
-        sock.set_read_timeout(Some(DNS_TIMEOUT))?;
-        sock.set_write_timeout(Some(DNS_TIMEOUT))?;
-        sock.send_to(&query, nameserver)?;
-        let mut buf = vec![0u8; 1500];
-        let n = sock.recv(&mut buf)?;
-        buf.truncate(n);
-        Ok(buf)
-    })
-    .await
-    .map_err(|e| ShimError::Backend(format!("dns query join error: {e}")))??;
-
-    Ok(parse_dns_response(&resp, txid))
 }

@@ -73,6 +73,7 @@ pub struct WorkerBundleSpec {
     pub container_port: u16,
     pub netns_path: Option<String>,
     pub resolv_conf_path: Option<PathBuf>,
+    pub hosts_path: Option<PathBuf>,
     pub assets_root: Option<PathBuf>,
     pub assets_binding: Option<String>,
     pub r2_bindings: Vec<String>,
@@ -87,6 +88,7 @@ pub struct TaskBundleMeta {
     pub container_port: u16,
     pub netns_path: Option<String>,
     pub resolv_conf_path: Option<PathBuf>,
+    pub hosts_path: Option<PathBuf>,
     pub assets_root: Option<PathBuf>,
     pub annotations: BTreeMap<String, String>,
 }
@@ -98,6 +100,7 @@ impl From<&WorkerBundleSpec> for TaskBundleMeta {
             container_port: spec.container_port,
             netns_path: spec.netns_path.clone(),
             resolv_conf_path: spec.resolv_conf_path.clone(),
+            hosts_path: spec.hosts_path.clone(),
             assets_root: spec.assets_root.clone(),
             annotations: spec.annotations.clone(),
         }
@@ -407,7 +410,8 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         memory_limit_mb,
         container_port,
         netns_path: extract_netns(&spec),
-        resolv_conf_path: extract_resolv_conf(&spec),
+        resolv_conf_path: extract_mount_source(&spec, "/etc/resolv.conf"),
+        hosts_path: extract_mount_source(&spec, "/etc/hosts"),
         assets_root,
         assets_binding,
         r2_bindings: wrangler.r2_buckets.into_iter().map(|b| b.binding).collect(),
@@ -428,11 +432,12 @@ fn extract_netns(spec: &Spec) -> Option<String> {
         })
 }
 
-fn extract_resolv_conf(spec: &Spec) -> Option<PathBuf> {
+fn extract_mount_source(spec: &Spec, destination: &str) -> Option<PathBuf> {
+    let dst = Path::new(destination);
     spec.mounts().as_ref().and_then(|mounts| {
         mounts
             .iter()
-            .find(|m| m.destination() == Path::new("/etc/resolv.conf"))
+            .find(|m| m.destination() == dst)
             .and_then(|m| m.source().clone())
     })
 }

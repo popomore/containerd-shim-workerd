@@ -15,17 +15,21 @@ repository = "https://github.com/popomore/containerd-shim-workerd"
 axum = "0.8"
 base64 = "0.23"
 futures-util = "0.3"
+hickory-resolver = "0.26"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "http1", "http2"] }
 jsonschema = { version = "0.67", default-features = false }
 oci-spec = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+resolv-conf = "0.7"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tower-service = "0.3"
 tracing = "0.1"
 webpki-roots = "1"

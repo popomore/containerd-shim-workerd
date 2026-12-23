@@ -102,6 +102,12 @@ pub trait WorkerdBackend: Send + Sync {
     }
 
     fn unlink_assets(&self, _task_id: &str) {}
+
+    /// Optional Unix Domain Socket path for raw HTTP/1.1 `101 Switching Protocols`
+    /// upgrades (e.g. WebSockets).
+    fn upgrade_socket_path(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Embedded static `config.capnp` and Host Dispatcher script compiled into the shim binary.
@@ -418,6 +424,10 @@ impl WorkerdBackend for WorkerdProcessBackend {
     fn unlink_assets(&self, task_id: &str) {
         let link_path = self.runtime_dir.join("assets").join(task_id);
         let _ = fs::remove_file(&link_path);
+    }
+
+    fn upgrade_socket_path(&self) -> Option<PathBuf> {
+        Some(self.socket_path.clone())
     }
 }
 

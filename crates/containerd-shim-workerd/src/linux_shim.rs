@@ -10,8 +10,6 @@
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::fs::File;
-    use std::os::fd::AsRawFd;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +26,7 @@ mod imp {
     use containerd_shim::publisher::RemotePublisher;
     use containerd_shim::{Config, Flags, StartOpts, TtrpcResult};
     use shim_core::bundle::inspect_oci_container_kind;
-    use shim_core::error::{Result, ShimError};
+    use shim_core::error::ShimError;
     use shim_core::logs::LogRouter;
     use shim_core::task::TaskStatus;
     use shim_core::workerd::{CrashPolicy, WorkerdProcessBackend, WorkerdProcessConfig};
@@ -74,32 +72,6 @@ mod imp {
                 );
             }
         }
-    }
-
-    fn bind_in_pod_netns(netns_path: &Path, port: u16) -> Result<tokio::net::TcpListener> {
-        let netns_path = netns_path.to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<std::net::TcpListener>>();
-
-        // Enter Pod NetNS on a dedicated short-lived OS thread so Tokio worker threads
-        // remain in the Host Network Namespace (able to reach loopback workerd).
-        std::thread::spawn(move || {
-            let res = (|| -> std::io::Result<std::net::TcpListener> {
-                let file = File::open(&netns_path)?;
-                let rc = unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) };
-                if rc != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let listener = std::net::TcpListener::bind(("0.0.0.0", port))?;
-                listener.set_nonblocking(true)?;
-                Ok(listener)
-            })();
-            let _ = tx.send(res);
-        });
-
-        let std_listener = rx
-            .recv()
-            .map_err(|e| ShimError::Backend(format!("netns bind thread failed: {e}")))??;
-        Ok(tokio::net::TcpListener::from_std(std_listener)?)
     }
 
     struct SandboxEntry {
@@ -217,9 +189,12 @@ mod imp {
                 logs,
             );
 
-            if let Err(e) =
-                shim_core::outbound::spawn_outbound_proxy(outbound_socket_path, engine.task_store())
-                    .await
+            if let Err(e) = shim_core::outbound::spawn_outbound_proxy(
+                outbound_socket_path,
+                engine.task_store(),
+                engine.outbound_pools(),
+            )
+            .await
             {
                 error!("failed to start Pod outbound proxy on unix socket: {e}");
             }
@@ -483,8 +458,12 @@ mod imp {
                     .await;
                 let listener = match effective_netns.as_deref() {
                     Some(netns) if !netns.is_empty() => Some(
-                        bind_in_pod_netns(Path::new(netns), meta.container_port)
-                            .map_err(shim_err_to_ttrpc)?,
+                        shim_core::netns::bind_tcp_listener(
+                            Some(Path::new(netns)),
+                            meta.container_port,
+                        )
+                        .map_err(ShimError::from)
+                        .map_err(shim_err_to_ttrpc)?,
                     ),
                     _ => None,
                 };

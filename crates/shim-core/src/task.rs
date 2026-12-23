@@ -87,6 +87,13 @@ impl Default for TaskStore {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TaskNetworkContext {
+    pub netns_path: Option<String>,
+    pub resolv_conf_path: Option<PathBuf>,
+    pub hosts_path: Option<PathBuf>,
+}
+
 impl TaskStore {
     pub fn new() -> Self {
         let (events_tx, _) = broadcast::channel(256);
@@ -148,11 +155,13 @@ impl TaskStore {
         self.inner.read().await
     }
 
-    pub async fn get_network_context(&self, id: &str) -> Option<(Option<String>, Option<PathBuf>)> {
+    pub async fn get_network_context(&self, id: &str) -> Option<TaskNetworkContext> {
         let guard = self.inner.read().await;
-        guard
-            .get(id)
-            .map(|r| (r.meta.netns_path.clone(), r.meta.resolv_conf_path.clone()))
+        guard.get(id).map(|r| TaskNetworkContext {
+            netns_path: r.meta.netns_path.clone(),
+            resolv_conf_path: r.meta.resolv_conf_path.clone(),
+            hosts_path: r.meta.hosts_path.clone(),
+        })
     }
 
     pub async fn set_netns_path(&self, id: &str, netns_path: Option<String>) {
