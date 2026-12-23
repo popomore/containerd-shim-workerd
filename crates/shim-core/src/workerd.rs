@@ -44,6 +44,7 @@ pub struct WorkerRegistration {
     pub env: BTreeMap<String, String>,
     pub allow_outbound: bool,
     pub has_assets: bool,
+    pub r2_bindings: Vec<String>,
 }
 
 impl WorkerRegistration {
@@ -58,6 +59,7 @@ impl WorkerRegistration {
             env: spec.env.clone(),
             allow_outbound: spec.allow_outbound,
             has_assets: spec.assets_root.is_some(),
+            r2_bindings: spec.r2_mounts.keys().cloned().collect(),
         }
     }
 }

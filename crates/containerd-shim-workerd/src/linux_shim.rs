@@ -163,15 +163,19 @@ mod imp {
 
             let logs = LogRouter::new();
             let assets = shim_core::assets::AssetRouter::new();
+            let r2 = shim_core::assets::R2Router::new();
+            let outbound = shim_core::assets::OutboundRouter::new();
             let internal_addr = match shim_core::assets::spawn_internal_service(
                 token.clone(),
                 assets.clone(),
+                r2.clone(),
+                outbound.clone(),
             )
             .await
             {
                 Ok(addr) => addr.to_string(),
                 Err(e) => {
-                    error!("failed to start internal asset service: {e}");
+                    error!("failed to start internal binding service: {e}");
                     String::new()
                 }
             };
@@ -190,7 +194,7 @@ mod imp {
                 error!("failed to start supervised workerd process: {e}");
             }
 
-            let engine = SharedShimEngine::with_assets(
+            let engine = SharedShimEngine::with_routers(
                 EngineConfig {
                     pool_memory_budget_mb: 2048,
                     crash_policy: CrashPolicy::Resync,
@@ -198,6 +202,8 @@ mod imp {
                 backend.clone(),
                 logs,
                 assets,
+                r2,
+                outbound,
             );
 
             // Spawn crash detection & automatic Resync supervisor

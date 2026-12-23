@@ -14,9 +14,19 @@ struct OciConfig {
     #[serde(default)]
     root: Option<OciRoot>,
     #[serde(default)]
+    mounts: Vec<OciMount>,
+    #[serde(default)]
     linux: Option<OciLinux>,
     #[serde(default)]
     annotations: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OciMount {
+    #[serde(default)]
+    destination: String,
+    #[serde(default)]
+    source: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,6 +125,8 @@ pub struct WorkerBundleSpec {
     pub container_port: u16,
     pub netns_path: Option<String>,
     pub assets_root: Option<PathBuf>,
+    pub r2_mounts: BTreeMap<String, PathBuf>,
+    pub resolv_conf_path: Option<PathBuf>,
     pub annotations: BTreeMap<String, String>,
 }
 
@@ -273,6 +285,33 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
             .and_then(|n| n.path.clone())
     });
 
+    // Resolve `workerd.shim/r2-bindings: "BLOBS=/data/r2,CACHE=/data/cache"` against OCI mounts
+    let mut r2_mounts = BTreeMap::new();
+    if let Some(raw_bindings) = oci.annotations.get("workerd.shim/r2-bindings") {
+        for pair in raw_bindings.split(',') {
+            if let Some((binding, dest)) = pair.trim().split_once('=') {
+                let binding = binding.trim();
+                let dest = dest.trim();
+                if binding.is_empty() || dest.is_empty() {
+                    continue;
+                }
+                if let Some(m) = oci.mounts.iter().find(|m| m.destination == dest && !m.source.is_empty()) {
+                    r2_mounts.insert(binding.to_string(), PathBuf::from(&m.source));
+                } else {
+                    // Fallback to path inside rootfs when not backed by an external OCI mount
+                    let rel = dest.trim_start_matches('/');
+                    r2_mounts.insert(binding.to_string(), rootfs_dir.join(rel));
+                }
+            }
+        }
+    }
+
+    let resolv_conf_path = oci
+        .mounts
+        .iter()
+        .find(|m| m.destination == "/etc/resolv.conf" && !m.source.is_empty())
+        .map(|m| PathBuf::from(&m.source));
+
     Ok(WorkerBundleSpec {
         main_module: manifest.main_module,
         compatibility_date: manifest.compatibility_date,
@@ -285,6 +324,8 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         container_port,
         netns_path,
         assets_root,
+        r2_mounts,
+        resolv_conf_path,
         annotations: oci.annotations,
     })
 }

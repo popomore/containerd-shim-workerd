@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::assets::AssetRouter;
+use crate::assets::{AssetRouter, OutboundRouter, R2Router};
 use crate::bundle::load_oci_bundle;
 use crate::error::{Result, ShimError};
 use crate::logs::{LogEntry, LogRouter};
@@ -48,6 +48,8 @@ pub struct SharedShimEngine {
     tasks: TaskStore,
     logs: LogRouter,
     assets: AssetRouter,
+    r2: R2Router,
+    outbound: OutboundRouter,
     backend: Arc<dyn WorkerdBackend>,
 }
 
@@ -57,20 +59,31 @@ impl SharedShimEngine {
         backend: Arc<dyn WorkerdBackend>,
         logs: LogRouter,
     ) -> Self {
-        Self::with_assets(config, backend, logs, AssetRouter::new())
+        Self::with_routers(
+            config,
+            backend,
+            logs,
+            AssetRouter::new(),
+            R2Router::new(),
+            OutboundRouter::new(),
+        )
     }
 
-    pub fn with_assets(
+    pub fn with_routers(
         config: EngineConfig,
         backend: Arc<dyn WorkerdBackend>,
         logs: LogRouter,
         assets: AssetRouter,
+        r2: R2Router,
+        outbound: OutboundRouter,
     ) -> Self {
         Self {
             config,
             tasks: TaskStore::new(),
             logs,
             assets,
+            r2,
+            outbound,
             backend,
         }
     }
@@ -141,6 +154,12 @@ impl SharedShimEngine {
         if let Some(assets_root) = &spec.assets_root {
             self.assets.register(id.to_string(), assets_root.clone()).await;
         }
+        if !spec.r2_mounts.is_empty() {
+            self.r2.register_all(id, &spec.r2_mounts).await;
+        }
+        self.outbound
+            .register(id.to_string(), spec.resolv_conf_path.clone())
+            .await;
         self.backend.register_worker(id, reg).await?;
 
         let listener = match listener {
@@ -252,6 +271,8 @@ impl SharedShimEngine {
         };
 
         self.assets.remove(id).await;
+        self.r2.remove_task(id).await;
+        self.outbound.remove(id).await;
         self.logs.remove_task(id).await;
         self.tasks.emit(TaskEvent::Deleted { id: id.to_string() });
         Ok(snap)
@@ -511,9 +532,20 @@ mod tests {
         router
             .register("studio-1".to_string(), spec.assets_root.unwrap())
             .await;
-        let addr = crate::assets::spawn_internal_service("secret-tok".to_string(), router)
-            .await
-            .unwrap();
+        let r2_router = R2Router::new();
+        let r2_dir = dir.join("pvc-r2");
+        let mut r2_map = std::collections::BTreeMap::new();
+        r2_map.insert("BLOBS".to_string(), r2_dir.clone());
+        r2_router.register_all("studio-1", &r2_map).await;
+
+        let addr = crate::assets::spawn_internal_service(
+            "secret-tok".to_string(),
+            router,
+            r2_router,
+            OutboundRouter::new(),
+        )
+        .await
+        .unwrap();
 
         let client = reqwest::Client::new();
         let unauth = client
@@ -531,6 +563,42 @@ mod tests {
             .unwrap();
         assert_eq!(ok.status(), 200);
         assert_eq!(ok.text().await.unwrap(), "<h1>Studio</h1>");
+
+        // R2 PUT / HEAD / GET / Range / DELETE
+        let put = client
+            .put(format!("http://{addr}/_internal/r2/studio-1/BLOBS/manifests/v1.json"))
+            .bearer_auth("secret-tok")
+            .body("{\"ok\":true}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), 200);
+
+        let head = client
+            .head(format!("http://{addr}/_internal/r2/studio-1/BLOBS/manifests/v1.json"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200);
+
+        let range_get = client
+            .get(format!("http://{addr}/_internal/r2/studio-1/BLOBS/manifests/v1.json"))
+            .bearer_auth("secret-tok")
+            .header("range", "bytes=0-6")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_get.status(), 206);
+        assert_eq!(range_get.text().await.unwrap(), "{\"ok\":t");
+
+        let del = client
+            .delete(format!("http://{addr}/_internal/r2/studio-1/BLOBS/manifests/v1.json"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), 204);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

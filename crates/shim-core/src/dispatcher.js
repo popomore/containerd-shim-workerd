@@ -2,7 +2,7 @@
 // Uses `env.LOADER` (Dynamic Worker Loader) to manage multiple Pod Workers
 // inside a shared V8 Isolate pool without modifying workerd source code.
 
-import { WorkerEntrypoint } from "cloudflare:workers";
+import { WorkerEntrypoint, RpcTarget } from "cloudflare:workers";
 
 /** @type {Map<string, any>} */
 const registry = new Map();
@@ -47,8 +47,7 @@ function buildModules(spec) {
 
 /**
  * Loopback WorkerEntrypoint injected as `env.ASSETS` into dynamic workers
- * that declare `workerd.shim/assets-dir`. Proxies static asset fetches to the
- * shim's internal loopback asset server.
+ * that declare `workerd.shim/assets-dir`.
  */
 export class AssetProxy extends WorkerEntrypoint {
   async fetch(request) {
@@ -65,6 +64,133 @@ export class AssetProxy extends WorkerEntrypoint {
         authorization: `Bearer ${this.env.SHIM_CONTROL_TOKEN || ""}`,
       },
     });
+  }
+}
+
+/**
+ * Loopback WorkerEntrypoint injected as `globalOutbound` when `allowOutbound: true`.
+ * Forwards outbound fetches through the shim's Pod-aware outbound proxy (supporting CoreDNS).
+ */
+export class OutboundProxy extends WorkerEntrypoint {
+  async fetch(request) {
+    const taskId = this.ctx.props?.taskId;
+    const internalAddr = this.env.SHIM_INTERNAL_ADDR;
+    if (!taskId || !internalAddr) {
+      return new Response("outbound proxy unavailable", { status: 503 });
+    }
+    const headers = new Headers(request.headers);
+    headers.set("authorization", `Bearer ${this.env.SHIM_CONTROL_TOKEN || ""}`);
+    headers.set("x-target-url", request.url);
+    headers.set("x-target-method", request.method);
+    const targetUrl = `http://${internalAddr}/_internal/outbound/${encodeURIComponent(taskId)}`;
+    return this.env.SHIM_INTERNAL.fetch(targetUrl, {
+      method: "POST",
+      headers,
+      body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+    });
+  }
+}
+
+class R2ObjectBodyProxy extends RpcTarget {
+  #response;
+  constructor(key, size, etag, response) {
+    super();
+    this.key = key;
+    this.size = size;
+    this.etag = etag;
+    this.httpMetadata = {};
+    this.#response = response;
+  }
+  get body() {
+    return this.#response ? this.#response.body : null;
+  }
+  async arrayBuffer() {
+    return this.#response ? await this.#response.arrayBuffer() : new ArrayBuffer(0);
+  }
+  async text() {
+    return this.#response ? await this.#response.text() : "";
+  }
+  async json() {
+    return JSON.parse(await this.text());
+  }
+}
+
+/**
+ * Loopback WorkerEntrypoint injected as R2-compatible bindings (e.g. `env.BLOBS`)
+ * backed by the Pod's PVC mount on the shim host.
+ */
+export class R2Proxy extends WorkerEntrypoint {
+  #endpoint(key) {
+    const { taskId, binding } = this.ctx.props || {};
+    const internalAddr = this.env.SHIM_INTERNAL_ADDR;
+    const encodedKey = String(key)
+      .replace(/^\/+/, "")
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/");
+    return `http://${internalAddr}/_internal/r2/${encodeURIComponent(taskId)}/${encodeURIComponent(binding)}/${encodedKey}`;
+  }
+
+  #authHeaders(extra = {}) {
+    return {
+      authorization: `Bearer ${this.env.SHIM_CONTROL_TOKEN || ""}`,
+      ...extra,
+    };
+  }
+
+  async head(key) {
+    const resp = await this.env.SHIM_INTERNAL.fetch(this.#endpoint(key), {
+      method: "HEAD",
+      headers: this.#authHeaders(),
+    });
+    if (resp.status === 404) return null;
+    if (!resp.ok) throw new Error(`R2 head failed: HTTP ${resp.status}`);
+    const size = Number(resp.headers.get("content-length") || 0);
+    const etag = resp.headers.get("etag") || "";
+    return { key, size, etag, httpMetadata: {} };
+  }
+
+  async get(key, options) {
+    const extra = {};
+    if (options?.range) {
+      const r = options.range;
+      if (typeof r.offset === "number" && typeof r.length === "number") {
+        extra.range = `bytes=${r.offset}-${r.offset + r.length - 1}`;
+      } else if (typeof r.offset === "number") {
+        extra.range = `bytes=${r.offset}-`;
+      }
+    }
+    const resp = await this.env.SHIM_INTERNAL.fetch(this.#endpoint(key), {
+      method: "GET",
+      headers: this.#authHeaders(extra),
+    });
+    if (resp.status === 404) return null;
+    if (!resp.ok) throw new Error(`R2 get failed: HTTP ${resp.status}`);
+    const size = Number(resp.headers.get("content-length") || 0);
+    const etag = resp.headers.get("etag") || "";
+    return new R2ObjectBodyProxy(key, size, etag, resp);
+  }
+
+  async put(key, value) {
+    const resp = await this.env.SHIM_INTERNAL.fetch(this.#endpoint(key), {
+      method: "PUT",
+      headers: this.#authHeaders(),
+      body: value,
+    });
+    if (!resp.ok) throw new Error(`R2 put failed: HTTP ${resp.status}`);
+    const size = Number(resp.headers.get("content-length") || 0);
+    const etag = resp.headers.get("etag") || "";
+    return { key, size, etag, httpMetadata: {} };
+  }
+
+  async delete(key) {
+    const keys = Array.isArray(key) ? key : [key];
+    for (const k of keys) {
+      await this.env.SHIM_INTERNAL.fetch(this.#endpoint(k), {
+        method: "DELETE",
+        headers: this.#authHeaders(),
+      });
+    }
   }
 }
 
@@ -123,14 +249,22 @@ export default {
       if (spec.hasAssets && ctx?.exports?.AssetProxy) {
         workerEnv.ASSETS = ctx.exports.AssetProxy({ props: { taskId } });
       }
+      if (Array.isArray(spec.r2Bindings) && ctx?.exports?.R2Proxy) {
+        for (const binding of spec.r2Bindings) {
+          workerEnv[binding] = ctx.exports.R2Proxy({ props: { taskId, binding } });
+        }
+      }
+      const globalOutbound =
+        spec.allowOutbound && ctx?.exports?.OutboundProxy
+          ? ctx.exports.OutboundProxy({ props: { taskId } })
+          : null;
       return {
         compatibilityDate: spec.compatibilityDate || "2026-01-01",
         compatibilityFlags: spec.compatibilityFlags || [],
         mainModule: spec.mainModule || "index.js",
         modules: buildModules(spec),
         env: workerEnv,
-        // Block default outbound internet access when policy denies it
-        globalOutbound: spec.allowOutbound === false ? null : undefined,
+        globalOutbound,
       };
     });
 
