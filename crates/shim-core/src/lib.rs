@@ -428,4 +428,25 @@ mod tests {
         assert_eq!(snap.status, TaskStatus::Stopped);
         assert_eq!(snap.exit_code, Some(137));
     }
+
+    #[test]
+    fn embedded_workerd_config_generates_runtime_files() {
+        let token = crate::workerd::generate_random_token().unwrap();
+        assert_eq!(token.len(), 64);
+
+        let dir = std::env::temp_dir().join(format!("workerd-shim-test-{}", std::process::id()));
+        let cfg_path = crate::workerd::WorkerdProcessBackend::prepare_embedded_config(
+            &dir,
+            "127.0.0.1:19999",
+            &token,
+        )
+        .unwrap();
+
+        let capnp = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(capnp.contains("127.0.0.1:19999"));
+        assert!(capnp.contains(&token));
+        assert!(dir.join("dispatcher.js").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -130,17 +130,38 @@ mod imp {
         async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T {
             let workerd_bin = std::env::var("WORKERD_BIN")
                 .unwrap_or_else(|_| "/usr/local/bin/workerd".to_string());
-            let config_capnp = std::env::var("WORKERD_CONFIG")
-                .unwrap_or_else(|_| "/opt/workerd-shim/config.capnp".to_string());
             let listen_addr = std::env::var("WORKERD_ADDR")
                 .unwrap_or_else(|_| "127.0.0.1:18787".to_string());
-            let token = std::env::var("WORKERD_TOKEN")
-                .unwrap_or_else(|_| "dev-shim-token".to_string());
+            let token = std::env::var("WORKERD_TOKEN").unwrap_or_else(|_| {
+                shim_core::workerd::generate_random_token().unwrap_or_else(|e| {
+                    error!("failed to generate random control token: {e}");
+                    std::process::id().to_string()
+                })
+            });
+
+            let config_capnp = match std::env::var("WORKERD_CONFIG") {
+                Ok(path) if !path.is_empty() => PathBuf::from(path),
+                _ => {
+                    let runtime_dir = PathBuf::from(
+                        std::env::var("WORKERD_RUNTIME_DIR")
+                            .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
+                    );
+                    WorkerdProcessBackend::prepare_embedded_config(
+                        &runtime_dir,
+                        &listen_addr,
+                        &token,
+                    )
+                    .unwrap_or_else(|e| {
+                        error!("failed to prepare embedded workerd config: {e}");
+                        runtime_dir.join("config.capnp")
+                    })
+                }
+            };
 
             let logs = LogRouter::new();
             let backend = Arc::new(WorkerdProcessBackend::new(
                 PathBuf::from(workerd_bin),
-                PathBuf::from(config_capnp),
+                config_capnp,
                 listen_addr,
                 token,
                 logs.clone(),

@@ -52,9 +52,9 @@ flowchart TB
    - When the app container starts, the shim looks up the Pod's CNI NetNS via `io.kubernetes.cri.sandbox-id`, enters it briefly on a dedicated short-lived OS thread (`setns(CLONE_NEWNET)`), binds `0.0.0.0:<containerPort>`, and hands the `TcpListener` fd back to the host Tokio runtime.
    - This preserves full Kubernetes `PodIP`, `ClusterIP Service`, CoreDNS, Ingress, and Kubelet HTTP `readinessProbe` / `livenessProbe` compatibility.
 
-3. **Unmodified `workerd` + Dynamic Worker Loader**:
-   - The shim supervises `workerd serve --experimental config.capnp`, running `workerd-host/dispatcher.js` with a `workerLoader` binding (`env.LOADER`).
-   - Control plane endpoints (`PUT /_shim/workers/{id}`, `DELETE /_shim/workers/{id}`, `GET /_shim/health`) manage dynamic worker registrations, ConfigMap/Secret env injection, and outbound policy (`globalOutbound: null` when disabled).
+3. **Unmodified `workerd` + Embedded Dynamic Worker Loader**:
+   - The shim embeds its internal Host Dispatcher (`crates/shim-core/src/dispatcher.js`) via `include_str!` and generates `config.capnp` dynamically at startup under `/run/containerd-shim-workerd/` (mode `0700`) with a per-boot random 256-bit Bearer token.
+   - It then supervises `workerd serve --experimental <runtime_dir>/config.capnp` with the `workerLoader` binding (`env.LOADER`), exposing local control-plane endpoints (`PUT /_shim/workers/{id}`, `DELETE /_shim/workers/{id}`, `GET /_shim/health`).
 
 4. **Crash Detection & Recovery**:
    - A background supervisor polls the `workerd` child process. On unexpected exit, it supports two policies:

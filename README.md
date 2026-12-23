@@ -29,9 +29,9 @@ It is designed to coexist alongside `runc` and `crun` in standard K3s and Kubern
 ```bash
 cargo build --release -p containerd-shim-workerd
 sudo install -m 0755 target/release/containerd-shim-workerd-v1 /usr/local/bin/containerd-shim-workerd-v1
-sudo mkdir -p /opt/workerd-shim
-sudo cp workerd-host/config.capnp workerd-host/dispatcher.js /opt/workerd-shim/
 ```
+
+The internal `workerd` Host Dispatcher and `config.capnp` (with a fresh per-boot random control token) are embedded in `containerd-shim-workerd-v1` and materialized automatically under `/run/containerd-shim-workerd/` at startup—no external `config.capnp` or `dispatcher.js` files are required.
 
 Register the runtime handler in containerd (K3s drop-in at `/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/workerd.toml`):
 

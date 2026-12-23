@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashMap;
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,8 +96,24 @@ pub trait WorkerdBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<ForwardResponse>>;
 }
 
+/// Embedded Host Dispatcher Worker script compiled directly into the shim binary.
+const EMBEDDED_DISPATCHER_JS: &str = include_str!("dispatcher.js");
+
+/// Generates a 256-bit random hex bearer token for the local Shim ↔ workerd control plane.
+pub fn generate_random_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    let mut f = fs::File::open("/dev/urandom")?;
+    f.read_exact(&mut bytes)?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
-/// and talks to `workerd-host/dispatcher.js` over local HTTP.
+/// and talks to the embedded Host Dispatcher over local HTTP.
 pub struct WorkerdProcessBackend {
     base_url: String,
     control_token: String,
@@ -105,6 +125,60 @@ pub struct WorkerdProcessBackend {
 }
 
 impl WorkerdProcessBackend {
+    /// Materializes the embedded `dispatcher.js` and a dynamically generated `config.capnp`
+    /// into `runtime_dir` (mode `0700` on Unix) bound to `listen_addr` with `control_token`.
+    pub fn prepare_embedded_config(
+        runtime_dir: &Path,
+        listen_addr: &str,
+        control_token: &str,
+    ) -> Result<PathBuf> {
+        fs::create_dir_all(runtime_dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
+
+        let dispatcher_path = runtime_dir.join("dispatcher.js");
+        fs::write(&dispatcher_path, EMBEDDED_DISPATCHER_JS)?;
+
+        let escaped_addr = listen_addr.replace('"', "");
+        let escaped_token = control_token.replace('"', "");
+        let capnp = format!(
+            r#"using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    (name = "dispatcher", worker = .dispatcherWorker)
+  ],
+  sockets = [
+    (
+      name = "http",
+      address = "{escaped_addr}",
+      http = (),
+      service = "dispatcher"
+    )
+  ]
+);
+
+const dispatcherWorker :Workerd.Worker = (
+  modules = [
+    (name = "dispatcher.js", esModule = embed "dispatcher.js")
+  ],
+  compatibilityDate = "2026-01-01",
+  bindings = [
+    (name = "LOADER", workerLoader = ()),
+    (name = "SHIM_CONTROL_TOKEN", text = "{escaped_token}")
+  ]
+);
+"#
+        );
+
+        let config_path = runtime_dir.join("config.capnp");
+        fs::write(&config_path, capnp)?;
+        #[cfg(unix)]
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))?;
+
+        Ok(config_path)
+    }
+
     pub fn new(
         workerd_bin: PathBuf,
         config_capnp: PathBuf,
