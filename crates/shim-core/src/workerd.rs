@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashMap;
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,19 +96,68 @@ pub trait WorkerdBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<ForwardResponse>>;
 }
 
+/// Embedded static `config.capnp` and Host Dispatcher script compiled into the shim binary.
+const EMBEDDED_CONFIG_CAPNP: &str = include_str!("config.capnp");
+const EMBEDDED_DISPATCHER_JS: &str = include_str!("dispatcher.js");
+
+/// Generates a 256-bit random hex bearer token for the local Shim ↔ workerd control plane.
+pub fn generate_random_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    let mut f = fs::File::open("/dev/urandom")?;
+    f.read_exact(&mut bytes)?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Picks an ephemeral free loopback `127.0.0.1:<port>` address from the OS.
+pub fn pick_free_local_addr() -> Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.to_string())
+}
+
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
-/// and talks to `workerd-host/dispatcher.js` over local HTTP.
+/// and talks to the embedded Host Dispatcher over local HTTP.
 pub struct WorkerdProcessBackend {
+    listen_addr: String,
     base_url: String,
     control_token: String,
     client: reqwest::Client,
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
     config_capnp: PathBuf,
+    owned_runtime_dir: Option<PathBuf>,
     logs: LogRouter,
 }
 
+impl Drop for WorkerdProcessBackend {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.owned_runtime_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 impl WorkerdProcessBackend {
+    /// Materializes the static embedded `config.capnp` and `dispatcher.js` into
+    /// `runtime_dir` (mode `0700` on Unix). No secrets are written to disk:
+    /// `SHIM_CONTROL_TOKEN` is passed via process environment and the socket
+    /// address via `--socket-addr http=<addr>`.
+    pub fn prepare_embedded_config(runtime_dir: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(runtime_dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
+
+        fs::write(runtime_dir.join("dispatcher.js"), EMBEDDED_DISPATCHER_JS)?;
+        let config_path = runtime_dir.join("config.capnp");
+        fs::write(&config_path, EMBEDDED_CONFIG_CAPNP)?;
+
+        Ok(config_path)
+    }
+
     pub fn new(
         workerd_bin: PathBuf,
         config_capnp: PathBuf,
@@ -112,8 +165,27 @@ impl WorkerdProcessBackend {
         control_token: String,
         logs: LogRouter,
     ) -> Self {
+        Self::with_owned_runtime_dir(
+            workerd_bin,
+            config_capnp,
+            listen_addr,
+            control_token,
+            logs,
+            None,
+        )
+    }
+
+    pub fn with_owned_runtime_dir(
+        workerd_bin: PathBuf,
+        config_capnp: PathBuf,
+        listen_addr: String,
+        control_token: String,
+        logs: LogRouter,
+        owned_runtime_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             base_url: format!("http://{listen_addr}"),
+            listen_addr,
             control_token,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -122,6 +194,7 @@ impl WorkerdProcessBackend {
             child: Arc::new(RwLock::new(None)),
             workerd_bin,
             config_capnp,
+            owned_runtime_dir,
             logs,
         }
     }
@@ -130,7 +203,10 @@ impl WorkerdProcessBackend {
         let mut cmd = Command::new(&self.workerd_bin);
         cmd.arg("serve")
             .arg("--experimental")
+            .arg("--socket-addr")
+            .arg(format!("http={}", self.listen_addr))
             .arg(&self.config_capnp)
+            .env("SHIM_CONTROL_TOKEN", &self.control_token)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);

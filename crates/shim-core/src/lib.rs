@@ -428,4 +428,31 @@ mod tests {
         assert_eq!(snap.status, TaskStatus::Stopped);
         assert_eq!(snap.exit_code, Some(137));
     }
+
+    #[test]
+    fn embedded_workerd_config_generates_runtime_files() {
+        let token = crate::workerd::generate_random_token().unwrap();
+        assert_eq!(token.len(), 64);
+
+        let dir = std::env::temp_dir().join(format!("workerd-shim-test-{}", std::process::id()));
+        let cfg_path = crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir)
+            .unwrap();
+
+        let capnp = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
+        assert!(!capnp.contains(&token), "control token must not be written to disk");
+        assert!(dir.join("dispatcher.js").is_file());
+
+        {
+            let _backend = crate::workerd::WorkerdProcessBackend::with_owned_runtime_dir(
+                PathBuf::from("workerd"),
+                cfg_path,
+                "127.0.0.1:19999".to_string(),
+                token,
+                LogRouter::new(),
+                Some(dir.clone()),
+            );
+        }
+        assert!(!dir.exists(), "owned runtime dir should be cleaned up on drop");
+    }
 }

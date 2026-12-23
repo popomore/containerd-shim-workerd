@@ -130,20 +130,45 @@ mod imp {
         async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T {
             let workerd_bin = std::env::var("WORKERD_BIN")
                 .unwrap_or_else(|_| "/usr/local/bin/workerd".to_string());
-            let config_capnp = std::env::var("WORKERD_CONFIG")
-                .unwrap_or_else(|_| "/opt/workerd-shim/config.capnp".to_string());
-            let listen_addr = std::env::var("WORKERD_ADDR")
-                .unwrap_or_else(|_| "127.0.0.1:18787".to_string());
-            let token = std::env::var("WORKERD_TOKEN")
-                .unwrap_or_else(|_| "dev-shim-token".to_string());
+            let listen_addr = match std::env::var("WORKERD_ADDR") {
+                Ok(addr) if !addr.is_empty() => addr,
+                _ => shim_core::workerd::pick_free_local_addr().unwrap_or_else(|e| {
+                    error!("failed to allocate ephemeral port for workerd: {e}");
+                    "127.0.0.1:18787".to_string()
+                }),
+            };
+            let token = std::env::var("WORKERD_TOKEN").unwrap_or_else(|_| {
+                shim_core::workerd::generate_random_token().unwrap_or_else(|e| {
+                    error!("failed to generate random control token: {e}");
+                    std::process::id().to_string()
+                })
+            });
+
+            let (config_capnp, owned_runtime_dir) = match std::env::var("WORKERD_CONFIG") {
+                Ok(path) if !path.is_empty() => (PathBuf::from(path), None),
+                _ => {
+                    let base_dir = PathBuf::from(
+                        std::env::var("WORKERD_RUNTIME_DIR")
+                            .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
+                    );
+                    let proc_dir = base_dir.join(format!("pid-{}", std::process::id()));
+                    let cfg = WorkerdProcessBackend::prepare_embedded_config(&proc_dir)
+                        .unwrap_or_else(|e| {
+                            error!("failed to prepare embedded workerd config: {e}");
+                            proc_dir.join("config.capnp")
+                        });
+                    (cfg, Some(proc_dir))
+                }
+            };
 
             let logs = LogRouter::new();
-            let backend = Arc::new(WorkerdProcessBackend::new(
+            let backend = Arc::new(WorkerdProcessBackend::with_owned_runtime_dir(
                 PathBuf::from(workerd_bin),
-                PathBuf::from(config_capnp),
+                config_capnp,
                 listen_addr,
                 token,
                 logs.clone(),
+                owned_runtime_dir,
             ));
 
             if let Err(e) = backend.start().await {
