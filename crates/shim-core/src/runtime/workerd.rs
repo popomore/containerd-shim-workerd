@@ -19,11 +19,12 @@ use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-use crate::bundle::WorkerBundleSpec;
+use crate::consts::{defaults, env as env_keys, protocol};
 use crate::error::{Result, ShimError};
+use crate::oci::bundle::{R2BucketBinding, WorkerBundleSpec};
 #[cfg(test)]
-use crate::logs::LogEntry;
-use crate::logs::LogRouter;
+use crate::runtime::logs::LogEntry;
+use crate::runtime::logs::LogRouter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,25 +42,32 @@ pub struct WorkerRegistration {
     pub main_module: String,
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub modules: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wasm_modules: BTreeMap<String, String>,
+    #[serde(default)]
+    pub wasm_count: usize,
     pub env: BTreeMap<String, serde_json::Value>,
     pub assets_binding: Option<String>,
-    pub r2_bindings: Vec<String>,
+    pub r2_buckets: Vec<R2BucketBinding>,
 }
 
 impl WorkerRegistration {
+    /// Builds a lightweight control-plane registration without embedding multi-MB JS/Wasm
+    /// module strings; `dispatcher.js` loads module contents on-demand via `GET /_shim/bundle/{id}`.
     pub fn from_spec(spec: &WorkerBundleSpec, generation: u64) -> Self {
         Self {
             generation,
             main_module: spec.main_module.clone(),
             compatibility_date: spec.compatibility_date.clone(),
             compatibility_flags: spec.compatibility_flags.clone(),
-            modules: spec.modules.clone(),
-            wasm_modules: spec.wasm_modules.clone(),
+            modules: BTreeMap::new(),
+            wasm_modules: BTreeMap::new(),
+            wasm_count: spec.wasm_modules.len(),
             env: spec.env.clone(),
             assets_binding: spec.assets_binding.clone(),
-            r2_bindings: spec.r2_bindings.clone(),
+            r2_buckets: spec.r2_buckets.clone(),
         }
     }
 }
@@ -102,6 +110,12 @@ pub trait WorkerdBackend: Send + Sync {
     }
 
     fn unlink_assets(&self, _task_id: &str) {}
+
+    /// Optional Unix Domain Socket path for raw HTTP/1.1 `101 Switching Protocols`
+    /// upgrades (e.g. WebSockets).
+    fn upgrade_socket_path(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Embedded static `config.capnp` and Host Dispatcher script compiled into the shim binary.
@@ -121,17 +135,11 @@ pub fn generate_random_token() -> Result<String> {
     Ok(hex)
 }
 
-/// Picks an ephemeral free loopback `127.0.0.1:<port>` address from the OS.
-pub fn pick_free_local_addr() -> Result<String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.to_string())
-}
-
 /// Configuration for spawning and supervising a shared `workerd` process.
 pub struct WorkerdProcessConfig {
     pub workerd_bin: PathBuf,
     pub config_capnp: PathBuf,
-    pub listen_addr: String,
+    pub socket_path: PathBuf,
     pub control_token: String,
     pub isolate_memory_mb: u64,
     pub logs: LogRouter,
@@ -140,14 +148,16 @@ pub struct WorkerdProcessConfig {
 }
 
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
-/// with native `AssetsService`, native `ClusterBucket` (`/workerd/r2.js`), and V8 per-isolate
+/// over a local Unix Domain Socket (`workerd.sock`) with native `AssetsService`, native
+/// `ClusterBucket` (`/workerd/r2.js`), `globalOutbound` (`outbound.sock`), and V8 per-isolate
 /// memory limits (`WORKERD_ISOLATE_MEMORY_MB`).
 pub struct WorkerdProcessBackend {
-    listen_addr: String,
+    socket_path: PathBuf,
     base_url: String,
     control_token: String,
     isolate_memory_mb: u64,
-    client: reqwest::Client,
+    control_client: reqwest::Client,
+    data_client: reqwest::Client,
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
     config_capnp: PathBuf,
@@ -166,31 +176,67 @@ impl Drop for WorkerdProcessBackend {
 
 impl WorkerdProcessBackend {
     /// Materializes the static embedded `config.capnp`, `dispatcher.js`, and native
-    /// `assets/` + `r2-mounts/r2/` backing directories into `runtime_dir` (mode `0700`).
-    /// No secrets are written to disk.
-    pub fn prepare_embedded_config(runtime_dir: &Path) -> Result<PathBuf> {
-        fs::create_dir_all(runtime_dir.join("assets"))?;
-        fs::create_dir_all(runtime_dir.join("r2-mounts/r2"))?;
+    /// `assets/` + `r2-mounts/` directories into `runtime_dir` (mode `0700`).
+    ///
+    /// When `r2_state_dir` is provided (e.g. `/var/lib/containerd-shim-workerd`), `r2-mounts`
+    /// is symlinked to that persistent directory so R2 data does not live on `/run` tmpfs
+    /// and survives shim restarts and node reboots.
+    pub fn prepare_embedded_config(
+        runtime_dir: &Path,
+        r2_state_dir: Option<&Path>,
+    ) -> Result<PathBuf> {
+        fs::create_dir_all(runtime_dir.join(defaults::ASSETS_DIR_NAME))?;
         #[cfg(unix)]
         fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
 
-        fs::write(runtime_dir.join("dispatcher.js"), EMBEDDED_DISPATCHER_JS)?;
-        let config_path = runtime_dir.join("config.capnp");
+        let r2_mounts_link = runtime_dir.join(defaults::R2_MOUNTS_DIR_NAME);
+        if let Some(persistent_r2) = r2_state_dir {
+            fs::create_dir_all(persistent_r2.join(defaults::R2_SUBDIR_NAME))?;
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(persistent_r2, fs::Permissions::from_mode(0o700));
+                let _ = fs::remove_file(&r2_mounts_link);
+                if !r2_mounts_link.exists() {
+                    std::os::unix::fs::symlink(persistent_r2, &r2_mounts_link)?;
+                }
+            }
+            #[cfg(not(unix))]
+            fs::create_dir_all(r2_mounts_link.join(defaults::R2_SUBDIR_NAME))?;
+        } else {
+            fs::create_dir_all(r2_mounts_link.join(defaults::R2_SUBDIR_NAME))?;
+        }
+
+        fs::write(
+            runtime_dir.join(defaults::DISPATCHER_JS_NAME),
+            EMBEDDED_DISPATCHER_JS,
+        )?;
+        let config_path = runtime_dir.join(defaults::CONFIG_CAPNP_NAME);
         fs::write(&config_path, EMBEDDED_CONFIG_CAPNP)?;
 
         Ok(config_path)
     }
 
     pub fn new(cfg: WorkerdProcessConfig) -> Self {
+        let mut ctrl_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
+        // Data-plane client: never auto-follow 3xx redirects (return Location directly to caller)
+        // and do not impose a 30s total body timeout so SSE / streaming responses run uninterrupted.
+        let mut data_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none());
+        #[cfg(unix)]
+        {
+            ctrl_builder = ctrl_builder.unix_socket(cfg.socket_path.clone());
+            data_builder = data_builder.unix_socket(cfg.socket_path.clone());
+        }
         Self {
-            base_url: format!("http://{}", cfg.listen_addr),
-            listen_addr: cfg.listen_addr,
+            base_url: protocol::WORKERD_UDS_BASE_URL.to_string(),
+            socket_path: cfg.socket_path,
             control_token: cfg.control_token,
             isolate_memory_mb: cfg.isolate_memory_mb,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("reqwest client"),
+            control_client: ctrl_builder.build().expect("control reqwest client"),
+            data_client: data_builder.build().expect("data reqwest client"),
             child: Arc::new(RwLock::new(None)),
             workerd_bin: cfg.workerd_bin,
             config_capnp: cfg.config_capnp,
@@ -201,16 +247,17 @@ impl WorkerdProcessBackend {
     }
 
     pub async fn start(&self) -> Result<()> {
+        let _ = fs::remove_file(&self.socket_path);
         let mut cmd = Command::new(&self.workerd_bin);
         cmd.current_dir(&self.runtime_dir)
             .arg("serve")
             .arg("--experimental")
             .arg("--socket-addr")
-            .arg(format!("http={}", self.listen_addr))
+            .arg(format!("http=unix:{}", self.socket_path.display()))
             .arg(&self.config_capnp)
-            .env("SHIM_CONTROL_TOKEN", &self.control_token)
+            .env(env_keys::SHIM_CONTROL_TOKEN, &self.control_token)
             .env(
-                "WORKERD_ISOLATE_MEMORY_MB",
+                env_keys::WORKERD_ISOLATE_MEMORY_MB,
                 self.isolate_memory_mb.to_string(),
             )
             .stdout(std::process::Stdio::piped())
@@ -307,9 +354,13 @@ impl WorkerdBackend for WorkerdProcessBackend {
         reg: WorkerRegistration,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = format!("{}/_shim/workers/{task_id}", self.base_url);
+            let url = format!(
+                "{}{}/{task_id}",
+                self.base_url,
+                protocol::PATH_WORKERS_PREFIX
+            );
             let resp = self
-                .client
+                .control_client
                 .put(url)
                 .bearer_auth(&self.control_token)
                 .json(&reg)
@@ -329,9 +380,13 @@ impl WorkerdBackend for WorkerdProcessBackend {
 
     fn evict_worker<'a>(&'a self, task_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = format!("{}/_shim/workers/{task_id}", self.base_url);
+            let url = format!(
+                "{}{}/{task_id}",
+                self.base_url,
+                protocol::PATH_WORKERS_PREFIX
+            );
             let resp = self
-                .client
+                .control_client
                 .delete(url)
                 .bearer_auth(&self.control_token)
                 .send()
@@ -350,9 +405,9 @@ impl WorkerdBackend for WorkerdProcessBackend {
 
     fn health<'a>(&'a self) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            let url = format!("{}/_shim/health", self.base_url);
+            let url = format!("{}{}", self.base_url, protocol::PATH_HEALTH);
             let resp = self
-                .client
+                .control_client
                 .get(url)
                 .bearer_auth(&self.control_token)
                 .send()
@@ -373,13 +428,13 @@ impl WorkerdBackend for WorkerdProcessBackend {
 
             let req_stream = req.body.into_data_stream();
             let mut builder = self
-                .client
+                .data_client
                 .request(method, url)
-                .header("x-workerd-task-id", task_id)
+                .header(protocol::HEADER_TASK_ID, task_id)
                 .body(reqwest::Body::wrap_stream(req_stream));
 
             for (k, v) in req.headers {
-                if !k.eq_ignore_ascii_case("x-workerd-task-id") {
+                if !k.eq_ignore_ascii_case(protocol::HEADER_TASK_ID) {
                     builder = builder.header(k, v);
                 }
             }
@@ -410,7 +465,10 @@ impl WorkerdBackend for WorkerdProcessBackend {
     }
 
     fn link_assets(&self, task_id: &str, assets_root: &Path) -> Result<()> {
-        let link_path = self.runtime_dir.join("assets").join(task_id);
+        let link_path = self
+            .runtime_dir
+            .join(defaults::ASSETS_DIR_NAME)
+            .join(task_id);
         let _ = fs::remove_file(&link_path);
         #[cfg(unix)]
         std::os::unix::fs::symlink(assets_root, &link_path)?;
@@ -418,8 +476,15 @@ impl WorkerdBackend for WorkerdProcessBackend {
     }
 
     fn unlink_assets(&self, task_id: &str) {
-        let link_path = self.runtime_dir.join("assets").join(task_id);
+        let link_path = self
+            .runtime_dir
+            .join(defaults::ASSETS_DIR_NAME)
+            .join(task_id);
         let _ = fs::remove_file(&link_path);
+    }
+
+    fn upgrade_socket_path(&self) -> Option<PathBuf> {
+        Some(self.socket_path.clone())
     }
 }
 
@@ -522,7 +587,7 @@ impl WorkerdBackend for InMemoryMockBackend {
                 "app": reg.env.get("APP_NAME").and_then(|v| v.as_str()).unwrap_or_default(),
                 "greeting": reg.env.get("GREETING").and_then(|v| v.as_str()).unwrap_or_default(),
                 "hasSecret": reg.env.contains_key("SECRET_TOKEN"),
-                "wasmCount": reg.wasm_modules.len(),
+                "wasmCount": reg.wasm_count,
             });
 
             self.logs
@@ -540,5 +605,159 @@ impl WorkerdBackend for InMemoryMockBackend {
                 body: Body::from(serde_json::to_vec(&payload)?),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{any, get};
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workerd_process_backend_control_and_data_plane_over_uds() {
+        let dir = std::env::temp_dir().join(format!("workerd-backend-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(defaults::ASSETS_DIR_NAME)).unwrap();
+        let sock_path = dir.join(defaults::WORKERD_SOCKET_NAME);
+        let uds = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let app = Router::new()
+            .route(protocol::PATH_HEALTH, get(|| async { StatusCode::OK }))
+            .route(
+                "/_shim/workers/{id}",
+                any(|req: Request| async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer tok-123" {
+                        return StatusCode::UNAUTHORIZED;
+                    }
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [("location", "https://example.com/login")],
+                        "",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/echo",
+                get(|req: Request| async move {
+                    let host = req
+                        .headers()
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let tid = req
+                        .headers()
+                        .get(protocol::HEADER_TASK_ID)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    format!("{tid}@{host}")
+                }),
+            );
+
+        tokio::spawn(async move {
+            let _ = axum::serve(uds, app).await;
+        });
+
+        let backend = WorkerdProcessBackend::new(WorkerdProcessConfig {
+            workerd_bin: PathBuf::from("workerd"),
+            config_capnp: dir.join("config.capnp"),
+            socket_path: sock_path.clone(),
+            control_token: "tok-123".to_string(),
+            isolate_memory_mb: 128,
+            logs: LogRouter::new(),
+            runtime_dir: dir.clone(),
+            cleanup_runtime_dir_on_drop: true,
+        });
+
+        assert!(!backend.is_process_alive().await);
+        assert_eq!(
+            backend.upgrade_socket_path().as_deref(),
+            Some(sock_path.as_path())
+        );
+        assert!(backend.health().await.unwrap());
+
+        let reg = WorkerRegistration {
+            generation: 1,
+            main_module: "index.js".to_string(),
+            compatibility_date: defaults::COMPATIBILITY_DATE.to_string(),
+            compatibility_flags: vec![],
+            modules: BTreeMap::new(),
+            wasm_modules: BTreeMap::new(),
+            wasm_count: 0,
+            env: BTreeMap::new(),
+            assets_binding: None,
+            r2_buckets: vec![],
+        };
+        backend.register_worker("pod-a", reg).await.unwrap();
+
+        // Data-plane preserves Host and sets x-workerd-task-id
+        let resp = backend
+            .dispatch_http(
+                "pod-a",
+                ForwardRequest {
+                    method: "GET".to_string(),
+                    path_and_query: "/echo".to_string(),
+                    headers: vec![("host".to_string(), "studio.home.test".to_string())],
+                    body: Body::empty(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let bytes = http_body_util::BodyExt::collect(resp.body)
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&bytes[..], b"pod-a@studio.home.test");
+
+        // Data-plane MUST NOT auto-follow 302 redirects
+        let redir = backend
+            .dispatch_http(
+                "pod-a",
+                ForwardRequest {
+                    method: "GET".to_string(),
+                    path_and_query: "/redirect".to_string(),
+                    headers: vec![],
+                    body: Body::empty(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(redir.status, 302);
+        assert!(
+            redir
+                .headers
+                .iter()
+                .any(|(k, v)| k == "location" && v == "https://example.com/login")
+        );
+
+        // Asset symlink link & unlink
+        let fake_assets = dir.join("fake-assets");
+        fs::create_dir_all(&fake_assets).unwrap();
+        backend.link_assets("pod-a", &fake_assets).unwrap();
+        assert!(dir.join(defaults::ASSETS_DIR_NAME).join("pod-a").exists());
+        backend.unlink_assets("pod-a");
+        assert!(!dir.join(defaults::ASSETS_DIR_NAME).join("pod-a").exists());
+
+        backend.evict_worker("pod-a").await.unwrap();
     }
 }

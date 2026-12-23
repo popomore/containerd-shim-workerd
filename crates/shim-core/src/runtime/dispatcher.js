@@ -5,6 +5,16 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
+const HEADER_TASK_ID = "x-workerd-task-id";
+const HEADER_TARGET_URL = "x-workerd-target-url";
+const CONTROL_PREFIX = "/_shim/";
+const PATH_HEALTH = "/_shim/health";
+const WORKER_ROUTE_RE = /^\/_shim\/workers\/([^/]+)$/;
+const OUTBOUND_ORIGIN = "http://shim-outbound";
+const ASSETS_ORIGIN = "http://assets";
+const DEFAULT_COMPATIBILITY_DATE = "2026-01-01";
+const DEFAULT_MAIN_MODULE = "index.js";
+
 /** @type {Map<string, any>} */
 const registry = new Map();
 
@@ -66,8 +76,8 @@ export class AssetProxy extends WorkerEntrypoint {
     }
 
     const encodedTaskId = encodeURIComponent(taskId);
-    const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
-    const targetUrl = new URL(`http://assets/${encodedTaskId}${pathname}${url.search}`);
+    const pathname = url.pathname.endsWith("/") ? `${url.pathname}index.html` : url.pathname;
+    const targetUrl = new URL(`${ASSETS_ORIGIN}/${encodedTaskId}${pathname}${url.search}`);
 
     let normalizedDecoded;
     try {
@@ -84,6 +94,23 @@ export class AssetProxy extends WorkerEntrypoint {
     }
 
     return this.env.NATIVE_ASSETS.fetch(new Request(targetUrl, request));
+  }
+}
+
+/**
+ * Per-Pod `globalOutbound` proxy forwarding dynamic Worker `fetch()` calls to the
+ * Rust Shim's `outbound.sock` Unix socket so DNS resolution and TCP dialing run
+ * inside the Pod's CNI Network Namespace (preserving CoreDNS & NetworkPolicy).
+ */
+export class OutboundProxy extends WorkerEntrypoint {
+  async fetch(request) {
+    const taskId = this.ctx.props?.taskId;
+    if (!taskId) return new Response("outbound unavailable", { status: 503 });
+    const headers = new Headers(request.headers);
+    headers.set(HEADER_TASK_ID, taskId);
+    headers.set(HEADER_TARGET_URL, request.url);
+    const proxyReq = new Request(`${OUTBOUND_ORIGIN}/`, new Request(request, { headers }));
+    return this.env.SHIM_OUTBOUND.fetch(proxyReq);
   }
 }
 
@@ -111,11 +138,13 @@ export class PodTailWorker extends WorkerEntrypoint {
 
 /**
  * Thin key-prefixed R2Bucket proxy delegating to workerd's native `ClusterBucket`
- * + bundled `/workerd/r2.js` implementation.
+ * + bundled `/workerd/r2.js` implementation, isolated by a stable `<namespace>/<bucket>`
+ * scope that persists across Pod restarts and rolling updates.
  */
 export class R2Proxy extends WorkerEntrypoint {
   #prefix() {
-    const { taskId, binding } = this.ctx.props || {};
+    const { scope, taskId, binding } = this.ctx.props || {};
+    if (scope) return `${scope}/`;
     return `${taskId}/${binding}/`;
   }
 
@@ -161,19 +190,19 @@ export default {
     const url = new URL(request.url);
 
     // 1. Control Plane API (called only by Rust Shared Shim)
-    if (url.pathname.startsWith("/_shim/")) {
+    if (url.pathname.startsWith(CONTROL_PREFIX)) {
       if (!checkControlAuth(request, env)) {
         return new Response("unauthorized", { status: 401 });
       }
 
-      if (url.pathname === "/_shim/health" && request.method === "GET") {
+      if (url.pathname === PATH_HEALTH && request.method === "GET") {
         return Response.json({
           status: "ok",
           activeWorkers: registry.size,
         });
       }
 
-      const match = url.pathname.match(/^\/_shim\/workers\/([^/]+)$/);
+      const match = url.pathname.match(WORKER_ROUTE_RE);
       if (match) {
         const taskId = decodeURIComponent(match[1]);
 
@@ -195,7 +224,7 @@ export default {
     }
 
     // 2. Data Plane Dispatch (forwarded by Pod Sandbox Network Proxy)
-    const taskId = request.headers.get("x-workerd-task-id");
+    const taskId = request.headers.get(HEADER_TASK_ID);
     if (!taskId) {
       return new Response("missing X-Workerd-Task-Id header", { status: 400 });
     }
@@ -206,37 +235,59 @@ export default {
     }
 
     const cacheKey = `${taskId}:g${spec.generation}`;
-    const worker = env.LOADER.get(cacheKey, () => {
+    const worker = env.LOADER.get(cacheKey, async () => {
+      // Load JS & Wasm modules lazily from the Rust Shim over `unix:outbound.sock`
+      // only on cold start (or after LRU Isolate eviction) so neither Rust nor
+      // `dispatcher.js` keeps duplicate multi-MB source strings in memory.
+      let payload = spec;
+      if (!payload.modules || Object.keys(payload.modules).length === 0) {
+        const bundleResp = await env.SHIM_OUTBOUND.fetch(
+          `${OUTBOUND_ORIGIN}/_shim/bundle/${encodeURIComponent(taskId)}`,
+          {
+            headers: {
+              authorization: `Bearer ${env.SHIM_CONTROL_TOKEN || ""}`,
+            },
+          }
+        );
+        if (!bundleResp.ok) {
+          throw new Error(
+            `failed to lazy-load bundle for ${taskId}: HTTP ${bundleResp.status}`
+          );
+        }
+        payload = await bundleResp.json();
+      }
+
       const workerEnv = { ...(spec.env || {}) };
       if (spec.assetsBinding && ctx?.exports?.AssetProxy) {
         workerEnv[spec.assetsBinding] = ctx.exports.AssetProxy({ props: { taskId } });
       }
-      if (Array.isArray(spec.r2Bindings) && ctx?.exports?.R2Proxy) {
-        for (const binding of spec.r2Bindings) {
-          workerEnv[binding] = ctx.exports.R2Proxy({ props: { taskId, binding } });
+      if (Array.isArray(spec.r2Buckets) && ctx?.exports?.R2Proxy) {
+        for (const item of spec.r2Buckets) {
+          workerEnv[item.binding] = ctx.exports.R2Proxy({
+            props: { taskId, binding: item.binding, scope: item.scope },
+          });
         }
       }
       const workerConfig = {
-        compatibilityDate: spec.compatibilityDate || "2026-01-01",
+        compatibilityDate: spec.compatibilityDate || DEFAULT_COMPATIBILITY_DATE,
         compatibilityFlags: spec.compatibilityFlags || [],
-        mainModule: spec.mainModule || "index.js",
-        modules: buildModules(spec),
+        mainModule: spec.mainModule || DEFAULT_MAIN_MODULE,
+        modules: buildModules(payload),
         env: workerEnv,
       };
       if (ctx?.exports?.PodTailWorker) {
         workerConfig.tails = [ctx.exports.PodTailWorker({ props: { taskId } })];
+      }
+      if (ctx?.exports?.OutboundProxy) {
+        workerConfig.globalOutbound = ctx.exports.OutboundProxy({ props: { taskId } });
       }
       return workerConfig;
     });
 
     try {
       const forwardedHeaders = new Headers(request.headers);
-      forwardedHeaders.delete("x-workerd-task-id");
-      const forwardedReq = new Request(request.url, {
-        method: request.method,
-        headers: forwardedHeaders,
-        body: request.body,
-      });
+      forwardedHeaders.delete(HEADER_TASK_ID);
+      const forwardedReq = new Request(request, { headers: forwardedHeaders });
       const resp = await worker.getEntrypoint().fetch(forwardedReq);
       emitLog(taskId, "info", `${request.method} ${url.pathname} -> ${resp.status}`);
       return resp;

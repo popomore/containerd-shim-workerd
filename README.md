@@ -101,10 +101,10 @@ Verified on K3s `v1.36.5+k3s1` (Ubuntu Noble ARM64 VM on Mac Studio) with `worke
 `containerd-shim-workerd` targets high-density serverless HTTP and Wasm workloads rather than full OCI container compatibility:
 
 - **Not a general-purpose OCI runtime.** Images must package JS/TS ES Modules or Wasm modules under `/app` with an `ENTRYPOINT` or Pod `command`. Arbitrary Linux ELF binaries, native Node.js addons, shell commands, child processes, raw syscalls, `kubectl exec`, `Exec` probes, and privileged containers are not supported.
-- **Shared-process networking.** Isolates share the `workerd` host network namespace. Inbound HTTP keeps native Pod IPs, `ClusterIP` Services, and HTTP probes via per-Pod `setns` proxies, while per-Pod outbound `NetworkPolicy` attribution, generic TCP servers, and UDP sockets are restricted or unsupported.
+- **Shared-process networking.** Inbound HTTP and WebSockets keep native Pod IPs, `ClusterIP` Services, and HTTP probes via per-Pod `setns` listeners forwarded over Unix Domain Sockets; outbound HTTP, HTTPS, and WebSockets (`globalOutbound`) resolve DNS via `hickory-resolver` against each Pod's `/etc/resolv.conf` and `/etc/hosts` and dial inside the Pod's CNI Network Namespace (preserving Pod source IP and Kubernetes `NetworkPolicy`), while generic raw TCP servers and UDP sockets remain restricted or unsupported.
 - **Resource limits and OOM isolation.** V8 Isolate limits and shim admission budgets cannot fully replace per-container Linux cgroups; an extreme OOM in one Isolate can crash its shared `workerd` process (mitigated by automatic recovery and planned multi-pool cgroup sharding).
 - **Logical lifecycle and memory reclamation.** `Stop`/`Kill` is logical route eviction, and deleting Pods does not immediately return freed V8/allocator pages to the OS.
-- **Stateful and multi-container workloads.** `StatefulSet`, `PVC`, `emptyDir`, `Sidecar`, `InitContainer`, and multi-container Pods are not yet implemented.
+- **Stateful and multi-container workloads.** Native `ASSETS` and persistent `R2` bindings (`/var/lib/containerd-shim-workerd`, `WORKERD_R2_DIR`, scoped by `<namespace>/<bucket_name>`) are supported, while arbitrary POSIX filesystem `PVC` mounts, `StatefulSet`, `Sidecar`, `InitContainer`, and multi-container Pods are not yet implemented.
 
 ## Project Details
 

@@ -6,12 +6,13 @@ const config :Workerd.Config = (
     (name = "assets", assets = (path = "assets", config = "{\"html_handling\":\"none\"}", userWorker = "dispatcher")),
     (name = "r2", worker = .r2Worker),
     (name = "r2Bucket", bucket = (path = "r2", localDisk = "r2Disk")),
-    (name = "r2Disk", disk = (path = "r2-mounts", writable = true))
+    (name = "r2Disk", disk = (path = "r2-mounts", writable = true)),
+    (name = "shimOutbound", external = (address = "unix:outbound.sock", http = ()))
   ],
   sockets = [
     (
       name = "http",
-      address = "127.0.0.1:0",
+      address = "unix:workerd.sock",
       http = (),
       service = "dispatcher"
     )
@@ -27,6 +28,7 @@ const dispatcherWorker :Workerd.Worker = (
     (name = "LOADER", workerLoader = ()),
     (name = "NATIVE_ASSETS", service = (name = "assets", entrypoint = "AssetWorker")),
     (name = "NATIVE_R2", r2Bucket = (name = "r2", props = (json = "{\"bucket\":\"default\"}"))),
+    (name = "SHIM_OUTBOUND", service = "shimOutbound"),
     (name = "SHIM_CONTROL_TOKEN", fromEnvironment = "SHIM_CONTROL_TOKEN")
   ]
 );

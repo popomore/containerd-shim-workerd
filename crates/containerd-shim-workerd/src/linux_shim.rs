@@ -10,8 +10,6 @@
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::fs::File;
-    use std::os::fd::AsRawFd;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,16 +25,15 @@ mod imp {
     use containerd_shim::protos::types::task::Status;
     use containerd_shim::publisher::RemotePublisher;
     use containerd_shim::{Config, Flags, StartOpts, TtrpcResult};
-    use shim_core::bundle::inspect_oci_container_kind;
-    use shim_core::error::{Result, ShimError};
-    use shim_core::logs::LogRouter;
-    use shim_core::task::TaskStatus;
-    use shim_core::workerd::{CrashPolicy, WorkerdProcessBackend, WorkerdProcessConfig};
+    use shim_core::consts::{cri, defaults, env as env_keys};
+    use shim_core::error::ShimError;
+    use shim_core::oci::bundle::inspect_oci_container_kind;
+    use shim_core::oci::task::TaskStatus;
+    use shim_core::runtime::logs::LogRouter;
+    use shim_core::runtime::workerd::{CrashPolicy, WorkerdProcessBackend, WorkerdProcessConfig};
     use shim_core::{EngineConfig, SharedShimEngine};
     use tokio::sync::{RwLock, watch};
     use tracing::{error, info, warn};
-
-    const SHARED_GROUPING_ID: &str = "workerd-shared-pool";
 
     fn now_timestamp() -> Timestamp {
         let dur = SystemTime::now()
@@ -63,7 +60,7 @@ mod imp {
     }
 
     fn unmount_rootfs(bundle_dir: &Path, task_id: &str) {
-        let rootfs_dir = bundle_dir.join("rootfs");
+        let rootfs_dir = bundle_dir.join(defaults::OCI_ROOTFS_DIR);
         if let Ok(c_path) = CString::new(rootfs_dir.to_string_lossy().as_bytes()) {
             let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
             if rc != 0 {
@@ -74,32 +71,6 @@ mod imp {
                 );
             }
         }
-    }
-
-    fn bind_in_pod_netns(netns_path: &Path, port: u16) -> Result<tokio::net::TcpListener> {
-        let netns_path = netns_path.to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<std::net::TcpListener>>();
-
-        // Enter Pod NetNS on a dedicated short-lived OS thread so Tokio worker threads
-        // remain in the Host Network Namespace (able to reach loopback workerd).
-        std::thread::spawn(move || {
-            let res = (|| -> std::io::Result<std::net::TcpListener> {
-                let file = File::open(&netns_path)?;
-                let rc = unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) };
-                if rc != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let listener = std::net::TcpListener::bind(("0.0.0.0", port))?;
-                listener.set_nonblocking(true)?;
-                Ok(listener)
-            })();
-            let _ = tx.send(res);
-        });
-
-        let std_listener = rx
-            .recv()
-            .map_err(|e| ShimError::Backend(format!("netns bind thread failed: {e}")))??;
-        Ok(tokio::net::TcpListener::from_std(std_listener)?)
     }
 
     struct SandboxEntry {
@@ -136,7 +107,7 @@ mod imp {
         }
 
         async fn start_shim(&mut self, opts: StartOpts) -> containerd_shim::Result<String> {
-            let address = spawn(opts, SHARED_GROUPING_ID, Vec::new()).await?;
+            let address = spawn(opts, cri::SHARED_GROUPING_ID, Vec::new()).await?;
             Ok(address)
         }
 
@@ -153,68 +124,67 @@ mod imp {
         }
 
         async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T {
-            let workerd_bin = std::env::var("WORKERD_BIN")
-                .unwrap_or_else(|_| "/usr/local/bin/workerd".to_string());
-            let listen_addr = match std::env::var("WORKERD_ADDR") {
-                Ok(addr) if !addr.is_empty() => addr,
-                _ => shim_core::workerd::pick_free_local_addr().unwrap_or_else(|e| {
-                    error!("failed to allocate ephemeral port for workerd: {e}");
-                    "127.0.0.1:18787".to_string()
-                }),
-            };
-            let isolate_memory_mb = std::env::var("WORKERD_ISOLATE_MEMORY_MB")
+            let workerd_bin = std::env::var(env_keys::WORKERD_BIN)
+                .unwrap_or_else(|_| defaults::WORKERD_BIN.to_string());
+            let isolate_memory_mb = std::env::var(env_keys::WORKERD_ISOLATE_MEMORY_MB)
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(128);
-            let pool_memory_budget_mb = std::env::var("WORKERD_POOL_MEMORY_BUDGET_MB")
+                .unwrap_or(defaults::ISOLATE_MEMORY_MB);
+            let pool_memory_budget_mb = std::env::var(env_keys::WORKERD_POOL_MEMORY_BUDGET_MB)
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(4096);
-            let token = std::env::var("WORKERD_TOKEN").unwrap_or_else(|_| {
-                shim_core::workerd::generate_random_token().unwrap_or_else(|e| {
+                .unwrap_or(defaults::POOL_MEMORY_BUDGET_MB);
+            let token = std::env::var(env_keys::WORKERD_TOKEN).unwrap_or_else(|_| {
+                shim_core::runtime::workerd::generate_random_token().unwrap_or_else(|e| {
                     error!("failed to generate random control token: {e}");
                     std::process::id().to_string()
                 })
             });
 
             let base_dir = PathBuf::from(
-                std::env::var("WORKERD_RUNTIME_DIR")
-                    .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
+                std::env::var(env_keys::WORKERD_RUNTIME_DIR)
+                    .unwrap_or_else(|_| defaults::RUNTIME_DIR.to_string()),
+            );
+            let r2_state_dir = PathBuf::from(
+                std::env::var(env_keys::WORKERD_R2_DIR)
+                    .unwrap_or_else(|_| defaults::R2_DIR.to_string()),
             );
             let proc_dir = base_dir.join(format!("pid-{}", std::process::id()));
 
-            let (config_capnp, runtime_dir, cleanup_on_drop) = match std::env::var("WORKERD_CONFIG")
-            {
-                Ok(path) if !path.is_empty() => {
-                    let p = PathBuf::from(path);
-                    let dir = p.parent().unwrap_or(Path::new("/tmp")).to_path_buf();
-                    (p, dir, false)
-                }
-                _ => {
-                    let cfg = WorkerdProcessBackend::prepare_embedded_config(&proc_dir)
+            let (config_capnp, runtime_dir, cleanup_on_drop) =
+                match std::env::var(env_keys::WORKERD_CONFIG) {
+                    Ok(path) if !path.is_empty() => {
+                        let p = PathBuf::from(path);
+                        let dir = p.parent().unwrap_or(Path::new("/tmp")).to_path_buf();
+                        (p, dir, false)
+                    }
+                    _ => {
+                        let cfg = WorkerdProcessBackend::prepare_embedded_config(
+                            &proc_dir,
+                            Some(&r2_state_dir),
+                        )
                         .unwrap_or_else(|e| {
                             error!("failed to prepare embedded workerd config: {e}");
-                            proc_dir.join("config.capnp")
+                            proc_dir.join(defaults::CONFIG_CAPNP_NAME)
                         });
-                    (cfg, proc_dir, true)
-                }
-            };
+                        (cfg, proc_dir, true)
+                    }
+                };
+
+            let socket_path = runtime_dir.join(defaults::WORKERD_SOCKET_NAME);
+            let outbound_socket_path = runtime_dir.join(defaults::OUTBOUND_SOCKET_NAME);
 
             let logs = LogRouter::new();
             let backend = Arc::new(WorkerdProcessBackend::new(WorkerdProcessConfig {
                 workerd_bin: PathBuf::from(workerd_bin),
                 config_capnp,
-                listen_addr,
-                control_token: token,
+                socket_path,
+                control_token: token.clone(),
                 isolate_memory_mb,
                 logs: logs.clone(),
                 runtime_dir,
                 cleanup_runtime_dir_on_drop: cleanup_on_drop,
             }));
-
-            if let Err(e) = backend.start().await {
-                error!("failed to start supervised workerd process: {e}");
-            }
 
             let engine = SharedShimEngine::new(
                 EngineConfig {
@@ -224,6 +194,21 @@ mod imp {
                 backend.clone(),
                 logs,
             );
+
+            if let Err(e) = shim_core::net::outbound::spawn_outbound_proxy(
+                outbound_socket_path,
+                engine.task_store(),
+                engine.outbound_pools(),
+                token,
+            )
+            .await
+            {
+                error!("failed to start Pod outbound proxy on unix socket: {e}");
+            }
+
+            if let Err(e) = backend.start().await {
+                error!("failed to start supervised workerd process: {e}");
+            }
 
             let publisher = Arc::new(publisher);
             let engine_for_sup = engine.clone();
@@ -251,7 +236,7 @@ mod imp {
                                 if let Err(e) = pub_client
                                     .publish(
                                         ttrpc::context::Context::default(),
-                                        "/tasks/exit",
+                                        cri::TOPIC_TASK_EXIT,
                                         &ns,
                                         Box::new(ev),
                                     )
@@ -380,7 +365,7 @@ mod imp {
                     },
                 );
             } else {
-                let rootfs_dir = bundle_dir.join("rootfs");
+                let rootfs_dir = bundle_dir.join(defaults::OCI_ROOTFS_DIR);
                 let _ = std::fs::create_dir_all(&rootfs_dir);
                 let mut mounted = false;
                 if !req.rootfs.is_empty() {
@@ -444,7 +429,7 @@ mod imp {
             ev.container_id = req.id.clone();
             ev.bundle = req.bundle.clone();
             ev.pid = std::process::id();
-            self.publish_event("/tasks/create", ev).await;
+            self.publish_event(cri::TOPIC_TASK_CREATE, ev).await;
 
             let mut resp = api::CreateTaskResponse::new();
             resp.pid = std::process::id();
@@ -464,21 +449,27 @@ mod imp {
                     .task_bundle_meta(&req.id)
                     .await
                     .map_err(shim_err_to_ttrpc)?;
-                let sandbox_netns =
-                    if let Some(sb_id) = meta.annotations.get("io.kubernetes.cri.sandbox-id") {
-                        self.sandboxes
-                            .read()
-                            .await
-                            .get(sb_id)
-                            .and_then(|sb| sb.netns_path.clone())
-                    } else {
-                        None
-                    };
+                let sandbox_netns = if let Some(sb_id) = meta.annotations.get(cri::ANN_SANDBOX_ID) {
+                    self.sandboxes
+                        .read()
+                        .await
+                        .get(sb_id)
+                        .and_then(|sb| sb.netns_path.clone())
+                } else {
+                    None
+                };
                 let effective_netns = sandbox_netns.or(meta.netns_path);
+                self.engine
+                    .set_task_netns(&req.id, effective_netns.clone())
+                    .await;
                 let listener = match effective_netns.as_deref() {
                     Some(netns) if !netns.is_empty() => Some(
-                        bind_in_pod_netns(Path::new(netns), meta.container_port)
-                            .map_err(shim_err_to_ttrpc)?,
+                        shim_core::net::netns::bind_tcp_listener(
+                            Some(Path::new(netns)),
+                            meta.container_port,
+                        )
+                        .map_err(ShimError::from)
+                        .map_err(shim_err_to_ttrpc)?,
                     ),
                     _ => None,
                 };
@@ -491,7 +482,7 @@ mod imp {
             let mut ev = TaskStart::new();
             ev.container_id = req.id.clone();
             ev.pid = std::process::id();
-            self.publish_event("/tasks/start", ev).await;
+            self.publish_event(cri::TOPIC_TASK_START, ev).await;
 
             let mut resp = api::StartResponse::new();
             resp.pid = std::process::id();
@@ -539,7 +530,7 @@ mod imp {
             ev.pid = std::process::id();
             ev.exit_status = exit_status;
             ev.exited_at = Some(exited_at.clone()).into();
-            self.publish_event("/tasks/delete", ev).await;
+            self.publish_event(cri::TOPIC_TASK_DELETE, ev).await;
 
             let mut resp = api::DeleteResponse::new();
             resp.pid = std::process::id();
@@ -589,7 +580,7 @@ mod imp {
             ev.pid = std::process::id();
             ev.exit_status = exit_code;
             ev.exited_at = Some(now).into();
-            self.publish_event("/tasks/exit", ev).await;
+            self.publish_event(cri::TOPIC_TASK_EXIT, ev).await;
 
             Ok(api::Empty::new())
         }
@@ -662,7 +653,7 @@ mod imp {
     }
 
     pub async fn run_containerd_shim() {
-        containerd_shim::asynchronous::run::<WorkerdShim>("io.containerd.workerd.v1", None).await;
+        containerd_shim::asynchronous::run::<WorkerdShim>(cri::RUNTIME_TYPE, None).await;
     }
 }
 

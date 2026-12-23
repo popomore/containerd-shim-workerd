@@ -1,9 +1,8 @@
-pub mod bundle;
+pub mod consts;
 pub mod error;
-pub mod logs;
-pub mod proxy;
-pub mod task;
-pub mod workerd;
+pub mod net;
+pub mod oci;
+pub mod runtime;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,12 +11,13 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::bundle::{TaskBundleMeta, load_oci_bundle};
 use crate::error::{Result, ShimError};
-use crate::logs::{LogEntry, LogRouter};
-use crate::proxy::spawn_task_proxy;
-use crate::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
-use crate::workerd::{CrashPolicy, WorkerRegistration, WorkerdBackend};
+use crate::net::outbound::OutboundPoolRegistry;
+use crate::net::proxy::spawn_task_proxy;
+use crate::oci::bundle::{TaskBundleMeta, load_oci_bundle};
+use crate::oci::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
+use crate::runtime::logs::{LogEntry, LogRouter};
+use crate::runtime::workerd::{CrashPolicy, WorkerRegistration, WorkerdBackend};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -49,6 +49,7 @@ pub struct SharedShimEngine {
     config: EngineConfig,
     tasks: TaskStore,
     logs: LogRouter,
+    outbound_pools: OutboundPoolRegistry,
     backend: Arc<dyn WorkerdBackend>,
 }
 
@@ -58,6 +59,7 @@ impl SharedShimEngine {
             config,
             tasks: TaskStore::new(),
             logs,
+            outbound_pools: OutboundPoolRegistry::new(),
             backend,
         }
     }
@@ -220,6 +222,7 @@ impl SharedShimEngine {
         if let Some(tx) = shutdown {
             let _ = tx.send(());
         }
+        self.outbound_pools.evict(id).await;
         self.logs.close_fifos(id).await;
         if let Err(e) = self.backend.evict_worker(id).await {
             warn!(task_id = %id, "evict_worker during kill failed: {e}");
@@ -249,6 +252,7 @@ impl SharedShimEngine {
             rec.snapshot()
         };
 
+        self.outbound_pools.evict(id).await;
         self.backend.unlink_assets(id);
         self.logs.remove_task(id).await;
         self.tasks.emit(TaskEvent::Deleted { id: id.to_string() });
@@ -273,6 +277,18 @@ impl SharedShimEngine {
 
     pub fn log_router(&self) -> LogRouter {
         self.logs.clone()
+    }
+
+    pub fn task_store(&self) -> TaskStore {
+        self.tasks.clone()
+    }
+
+    pub fn outbound_pools(&self) -> OutboundPoolRegistry {
+        self.outbound_pools.clone()
+    }
+
+    pub async fn set_task_netns(&self, id: &str, netns_path: Option<String>) {
+        self.tasks.set_netns_path(id, netns_path).await;
     }
 
     pub async fn task_bundle_meta(&self, id: &str) -> Result<TaskBundleMeta> {
@@ -337,7 +353,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::workerd::InMemoryMockBackend;
+    use crate::runtime::workerd::InMemoryMockBackend;
 
     fn sample_bundle_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-js")
@@ -453,41 +469,86 @@ mod tests {
 
     #[test]
     fn embedded_workerd_config_generates_runtime_files_and_cleans_on_drop() {
-        let token = crate::workerd::generate_random_token().unwrap();
+        let token = crate::runtime::workerd::generate_random_token().unwrap();
         assert_eq!(token.len(), 64);
 
         let dir = std::env::temp_dir().join(format!("workerd-shim-test-{}", std::process::id()));
-        let cfg_path =
-            crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir).unwrap();
+        let r2_dir =
+            std::env::temp_dir().join(format!("workerd-shim-r2-test-{}", std::process::id()));
+        let cfg_path = crate::runtime::workerd::WorkerdProcessBackend::prepare_embedded_config(
+            &dir,
+            Some(&r2_dir),
+        )
+        .unwrap();
 
         let capnp = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
         assert!(capnp.contains("bundled = \"/workerd/r2.js\""));
+        assert!(capnp.contains("unix:workerd.sock"));
+        assert!(capnp.contains("unix:outbound.sock"));
         assert!(
             !capnp.contains(&token),
             "control token must not be written to disk"
         );
         assert!(dir.join("dispatcher.js").is_file());
         assert!(dir.join("assets").is_dir());
-        assert!(dir.join("r2-mounts/r2").is_dir());
+        assert!(r2_dir.join("r2").is_dir());
 
         {
-            let _backend =
-                crate::workerd::WorkerdProcessBackend::new(crate::workerd::WorkerdProcessConfig {
+            let _backend = crate::runtime::workerd::WorkerdProcessBackend::new(
+                crate::runtime::workerd::WorkerdProcessConfig {
                     workerd_bin: PathBuf::from("workerd"),
                     config_capnp: cfg_path,
-                    listen_addr: "127.0.0.1:19999".to_string(),
+                    socket_path: dir.join("workerd.sock"),
                     control_token: token,
                     isolate_memory_mb: 128,
                     logs: LogRouter::new(),
                     runtime_dir: dir.clone(),
                     cleanup_runtime_dir_on_drop: true,
-                });
+                },
+            );
         }
         assert!(
             !dir.exists(),
             "owned runtime dir should be cleaned up on drop"
         );
+        assert!(
+            r2_dir.join("r2").is_dir(),
+            "persistent R2 state dir must survive runtime_dir cleanup on drop"
+        );
+        let _ = std::fs::remove_dir_all(&r2_dir);
+    }
+
+    #[tokio::test]
+    async fn hickory_pod_resolver_parses_resolv_conf_and_hosts() {
+        let dir = std::env::temp_dir().join(format!("workerd-dns-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolv_path = dir.join("resolv.conf");
+        let hosts_path = dir.join("hosts");
+        std::fs::write(
+            &resolv_path,
+            "nameserver 10.245.0.10\nsearch default.svc.cluster.local svc.cluster.local\noptions ndots:5\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &hosts_path,
+            "127.0.0.1 localhost\n10.244.0.42 my-pod.default.svc.cluster.local my-pod\n",
+        )
+        .unwrap();
+
+        let resolver =
+            crate::net::outbound::build_pod_resolver(&crate::oci::task::TaskNetworkContext {
+                netns_path: None,
+                resolv_conf_path: Some(resolv_path),
+                hosts_path: Some(hosts_path),
+            });
+        let lookup = resolver.lookup_ip("my-pod.").await.unwrap();
+        let ips: Vec<std::net::IpAddr> = lookup.iter().collect();
+        assert_eq!(
+            ips,
+            vec!["10.244.0.42".parse::<std::net::IpAddr>().unwrap()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -508,7 +569,7 @@ mod tests {
             "assets": { "directory": "assets", "binding": "ASSETS" },
             "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "studio-blobs" }],
         }"#;
-        let parsed = crate::bundle::parse_and_validate_wrangler_json(
+        let parsed = crate::oci::bundle::parse_and_validate_wrangler_json(
             valid_jsonc,
             Path::new("wrangler.jsonc"),
         )
@@ -527,11 +588,93 @@ mod tests {
             "compatibility_date": "2026/10/29",
             "assets": { "binding": "ASSETS" }
         }"#;
-        let err =
-            crate::bundle::parse_and_validate_wrangler_json(invalid, Path::new("wrangler.json"))
-                .unwrap_err();
+        let err = crate::oci::bundle::parse_and_validate_wrangler_json(
+            invalid,
+            Path::new("wrangler.json"),
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ShimError::InvalidBundle { ref reason, .. } if reason.contains("schema validation failed"))
         );
+    }
+
+    #[tokio::test]
+    async fn engine_enforces_state_transitions_events_and_unlimited_budget() {
+        let logs = LogRouter::new();
+        let backend = Arc::new(InMemoryMockBackend::new(logs.clone()));
+        let engine = SharedShimEngine::new(
+            EngineConfig {
+                pool_memory_budget_mb: 0, // unlimited
+                crash_policy: CrashPolicy::Resync,
+            },
+            backend,
+            logs,
+        );
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .create_task("p1", sample_bundle_path())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            TaskEvent::Created { .. }
+        ));
+        assert_eq!(engine.list_tasks().await.len(), 1);
+        assert!(engine.task_bundle_meta("p1").await.is_ok());
+
+        // Cannot restart before start
+        assert!(matches!(
+            engine.restart_task("p1").await,
+            Err(ShimError::InvalidState { .. })
+        ));
+
+        engine
+            .set_task_netns("p1", Some("/var/run/netns/cni-x".to_string()))
+            .await;
+        assert_eq!(
+            engine
+                .task_bundle_meta("p1")
+                .await
+                .unwrap()
+                .netns_path
+                .as_deref(),
+            Some("/var/run/netns/cni-x")
+        );
+
+        engine.start_task("p1", None).await.unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            TaskEvent::Started { .. }
+        ));
+
+        // Cannot start twice or delete while running
+        assert!(matches!(
+            engine.start_task("p1", None).await,
+            Err(ShimError::InvalidState { .. })
+        ));
+        assert!(matches!(
+            engine.delete_task("p1").await,
+            Err(ShimError::InvalidState { .. })
+        ));
+
+        // Unlimited budget allows creating more tasks freely
+        engine
+            .create_task("p2", sample_bundle_path())
+            .await
+            .unwrap();
+        engine
+            .create_task("p3", sample_bundle_path())
+            .await
+            .unwrap();
+        assert_eq!(engine.list_tasks().await.len(), 3);
+
+        engine.kill_task("p1", 0).await.unwrap();
+        // Idempotent kill on stopped task
+        let again = engine.kill_task("p1", 9).await.unwrap();
+        assert_eq!(again.status, TaskStatus::Stopped);
+
+        engine.delete_task("p1").await.unwrap();
+        engine.outbound_pools().evict("p1").await;
     }
 }
