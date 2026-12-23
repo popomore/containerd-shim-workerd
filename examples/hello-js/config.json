@@ -1,0 +1,26 @@
+{
+  "ociVersion": "1.0.2",
+  "process": {
+    "env": [
+      "APP_NAME=hello-js",
+      "GREETING=Hello from shared workerd isolate",
+      "SECRET_TOKEN=s3cr3t-demo-value"
+    ]
+  },
+  "root": {
+    "path": "rootfs",
+    "readonly": true
+  },
+  "linux": {
+    "resources": {
+      "memory": {
+        "limit": 33554432
+      }
+    }
+  },
+  "annotations": {
+    "io.kubernetes.pod.name": "hello-js-0",
+    "io.kubernetes.pod.namespace": "default",
+    "workerd.shim/port": "8080"
+  }
+}

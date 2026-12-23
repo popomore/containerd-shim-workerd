@@ -1,0 +1,7 @@
+{
+  "mainModule": "index.js",
+  "compatibilityDate": "2026-01-01",
+  "compatibilityFlags": [],
+  "memoryLimitMb": 32,
+  "allowOutbound": false
+}

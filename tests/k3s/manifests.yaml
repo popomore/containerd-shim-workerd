@@ -1,0 +1,161 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: workerd-shim-test
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: workerd-shared
+handler: workerd-shared
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-config
+  namespace: workerd-shim-test
+data:
+  CONFIG_MSG: "hello-from-k3s-configmap"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: demo-secret
+  namespace: workerd-shim-test
+type: Opaque
+stringData:
+  API_SECRET: "super-secret-k3s-token-2026"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-js
+  namespace: workerd-shim-test
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: hello-js
+  template:
+    metadata:
+      labels:
+        app: hello-js
+    spec:
+      nodeName: k3s-studio
+      runtimeClassName: workerd-shared
+      containers:
+        - name: app
+          image: docker.io/local/workerd-hello-js:v1
+          imagePullPolicy: Never
+          command: ["/app/index.js"]
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: demo-config
+            - secretRef:
+                name: demo-secret
+          env:
+            - name: APP_NAME
+              value: "hello-js"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-js
+  namespace: workerd-shim-test
+spec:
+  selector:
+    app: hello-js
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-wasm
+  namespace: workerd-shim-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hello-wasm
+  template:
+    metadata:
+      labels:
+        app: hello-wasm
+    spec:
+      nodeName: k3s-studio
+      runtimeClassName: workerd-shared
+      containers:
+        - name: app
+          image: docker.io/local/workerd-hello-wasm:v1
+          imagePullPolicy: Never
+          command: ["/app/index.js"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-wasm
+  namespace: workerd-shim-test
+spec:
+  selector:
+    app: hello-wasm
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+# Traditional runc coexistence Pod (also serves as curl client inside K3s network)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: runc-client
+  namespace: workerd-shim-test
+  labels:
+    app: runc-client
+spec:
+  nodeName: k3s-studio
+  containers:
+    - name: client
+      image: curlimages/curl:8.11.1
+      command: ["sleep", "3600"]

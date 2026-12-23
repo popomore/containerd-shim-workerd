@@ -1,0 +1,8 @@
+/target
+/target-linux
+/vendor
+/dist
+/.goals
+.DS_Store
+*.swp
+*.swo
