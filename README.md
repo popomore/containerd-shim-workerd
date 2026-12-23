@@ -49,7 +49,7 @@ sudo systemctl restart k3s
 
 ### Building an App Image
 
-Package your ES Module (`index.js`), optional `.wasm` files, and optional `worker.manifest.json` under `/app` in a minimal `FROM scratch` image:
+Package your ES Module (`index.js`), optional `.wasm` files, and optional `wrangler.json` / `wrangler.jsonc` under `/app` in a minimal `FROM scratch` image:
 
 ```dockerfile
 FROM scratch
@@ -67,7 +67,7 @@ docker save registry.example.com/hello:v1 -o hello.tar
 sudo k3s ctr -n k8s.io images import hello.tar
 ```
 
-See [Building OCI App Images](docs/building-images.md) for TypeScript bundling, Rust/Wasm modules, and `worker.manifest.json` options.
+See [Building OCI App Images](docs/building-images.md) for TypeScript bundling, Rust/Wasm modules, and `wrangler.json` / `wrangler.jsonc` options.
 
 ### Running an Example
 

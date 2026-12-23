@@ -31,7 +31,7 @@ mod imp {
     use shim_core::error::{Result, ShimError};
     use shim_core::logs::LogRouter;
     use shim_core::task::TaskStatus;
-    use shim_core::workerd::{CrashPolicy, WorkerdProcessBackend};
+    use shim_core::workerd::{CrashPolicy, WorkerdProcessBackend, WorkerdProcessConfig};
     use shim_core::{EngineConfig, SharedShimEngine};
     use tokio::sync::{RwLock, watch};
     use tracing::{error, info, warn};
@@ -60,6 +60,20 @@ mod imp {
             ShimError::Backend(_) | ShimError::Io(_) | ShimError::Json(_) => ttrpc::Code::INTERNAL,
         };
         ttrpc::Error::RpcStatus(ttrpc::get_status(code, err.to_string()))
+    }
+
+    fn unmount_rootfs(bundle_dir: &Path, task_id: &str) {
+        let rootfs_dir = bundle_dir.join("rootfs");
+        if let Ok(c_path) = CString::new(rootfs_dir.to_string_lossy().as_bytes()) {
+            let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
+            if rc != 0 {
+                warn!(
+                    task_id = %task_id,
+                    "umount2 rootfs failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
     }
 
     fn bind_in_pod_netns(netns_path: &Path, port: u16) -> Result<tokio::net::TcpListener> {
@@ -152,6 +166,10 @@ mod imp {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(128);
+            let pool_memory_budget_mb = std::env::var("WORKERD_POOL_MEMORY_BUDGET_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(4096);
             let token = std::env::var("WORKERD_TOKEN").unwrap_or_else(|_| {
                 shim_core::workerd::generate_random_token().unwrap_or_else(|e| {
                     error!("failed to generate random control token: {e}");
@@ -183,16 +201,16 @@ mod imp {
             };
 
             let logs = LogRouter::new();
-            let backend = Arc::new(WorkerdProcessBackend::with_owned_runtime_dir(
-                PathBuf::from(workerd_bin),
+            let backend = Arc::new(WorkerdProcessBackend::new(WorkerdProcessConfig {
+                workerd_bin: PathBuf::from(workerd_bin),
                 config_capnp,
                 listen_addr,
-                token,
+                control_token: token,
                 isolate_memory_mb,
-                logs.clone(),
+                logs: logs.clone(),
                 runtime_dir,
-                cleanup_on_drop,
-            ));
+                cleanup_runtime_dir_on_drop: cleanup_on_drop,
+            }));
 
             if let Err(e) = backend.start().await {
                 error!("failed to start supervised workerd process: {e}");
@@ -200,19 +218,49 @@ mod imp {
 
             let engine = SharedShimEngine::new(
                 EngineConfig {
-                    pool_memory_budget_mb: 2048,
+                    pool_memory_budget_mb,
                     crash_policy: CrashPolicy::Resync,
                 },
                 backend.clone(),
                 logs,
             );
 
+            let publisher = Arc::new(publisher);
             let engine_for_sup = engine.clone();
+            let publisher_for_sup = publisher.clone();
+            let ns_for_sup = self.namespace.clone();
             backend.spawn_supervisor(move || {
                 let eng = engine_for_sup.clone();
+                let pub_client = publisher_for_sup.clone();
+                let ns = ns_for_sup.clone();
                 async move {
                     match eng.handle_backend_crash().await {
-                        Ok(n) => info!("crash recovery resynced {n} running workers"),
+                        Ok(report) => {
+                            info!(
+                                "crash recovery handled {} running workers (killed={})",
+                                report.affected_tasks,
+                                report.killed_task_ids.len()
+                            );
+                            for task_id in report.killed_task_ids {
+                                let mut ev = TaskExit::new();
+                                ev.container_id = task_id.clone();
+                                ev.id = task_id;
+                                ev.pid = std::process::id();
+                                ev.exit_status = 137;
+                                ev.exited_at = Some(now_timestamp()).into();
+                                if let Err(e) = pub_client
+                                    .publish(
+                                        ttrpc::context::Context::default(),
+                                        "/tasks/exit",
+                                        &ns,
+                                        Box::new(ev),
+                                    )
+                                    .await
+                                {
+                                    warn!("failed to publish crash TaskExit event: {e}");
+                                }
+                            }
+                        }
                         Err(e) => error!("crash recovery failed: {e}"),
                     }
                 }
@@ -220,9 +268,10 @@ mod imp {
 
             WorkerdTaskService {
                 engine,
-                publisher: Arc::new(publisher),
+                publisher,
                 namespace: self.namespace.clone(),
                 exit: self.exit.clone(),
+                isolate_memory_mb,
                 sandboxes: Arc::new(RwLock::new(HashMap::new())),
                 containers: Arc::new(RwLock::new(HashMap::new())),
             }
@@ -235,6 +284,7 @@ mod imp {
         publisher: Arc<RemotePublisher>,
         namespace: String,
         exit: Arc<ExitSignal>,
+        isolate_memory_mb: u64,
         sandboxes: Arc<RwLock<HashMap<String, SandboxEntry>>>,
         containers: Arc<RwLock<HashMap<String, ContainerMeta>>>,
     }
@@ -351,10 +401,23 @@ mod imp {
                     mounted = true;
                 }
 
-                self.engine
-                    .create_task(&req.id, bundle_dir)
-                    .await
-                    .map_err(shim_err_to_ttrpc)?;
+                let snap = match self.engine.create_task(&req.id, bundle_dir.clone()).await {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        if mounted {
+                            unmount_rootfs(&bundle_dir, &req.id);
+                        }
+                        return Err(shim_err_to_ttrpc(err));
+                    }
+                };
+                if snap.memory_limit_mb > self.isolate_memory_mb {
+                    warn!(
+                        task_id = %req.id,
+                        requested_mb = snap.memory_limit_mb,
+                        isolate_limit_mb = self.isolate_memory_mb,
+                        "Pod memory limit exceeds WORKERD_ISOLATE_MEMORY_MB; V8 isolate will still be capped by pool isolate limit"
+                    );
+                }
 
                 self.engine
                     .log_router()
@@ -396,26 +459,25 @@ mod imp {
             if let Some(sb) = self.sandboxes.write().await.get_mut(&req.id) {
                 sb.status = Status::RUNNING;
             } else {
-                let spec = self
+                let meta = self
                     .engine
-                    .task_bundle_spec(&req.id)
+                    .task_bundle_meta(&req.id)
                     .await
                     .map_err(shim_err_to_ttrpc)?;
-                let sandbox_netns = if let Some(sb_id) =
-                    spec.annotations.get("io.kubernetes.cri.sandbox-id")
-                {
-                    self.sandboxes
-                        .read()
-                        .await
-                        .get(sb_id)
-                        .and_then(|sb| sb.netns_path.clone())
-                } else {
-                    None
-                };
-                let effective_netns = sandbox_netns.or(spec.netns_path);
+                let sandbox_netns =
+                    if let Some(sb_id) = meta.annotations.get("io.kubernetes.cri.sandbox-id") {
+                        self.sandboxes
+                            .read()
+                            .await
+                            .get(sb_id)
+                            .and_then(|sb| sb.netns_path.clone())
+                    } else {
+                        None
+                    };
+                let effective_netns = sandbox_netns.or(meta.netns_path);
                 let listener = match effective_netns.as_deref() {
                     Some(netns) if !netns.is_empty() => Some(
-                        bind_in_pod_netns(Path::new(netns), spec.container_port)
+                        bind_in_pod_netns(Path::new(netns), meta.container_port)
                             .map_err(shim_err_to_ttrpc)?,
                     ),
                     _ => None,
@@ -467,17 +529,7 @@ mod imp {
                 if let Some(meta) = self.containers.write().await.remove(&req.id)
                     && meta.rootfs_mounted
                 {
-                    let rootfs_dir = PathBuf::from(&meta.bundle).join("rootfs");
-                    if let Ok(c_path) = CString::new(rootfs_dir.to_string_lossy().as_bytes()) {
-                        let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
-                        if rc != 0 {
-                            warn!(
-                                task_id = %req.id,
-                                "umount2 rootfs failed: {}",
-                                std::io::Error::last_os_error()
-                            );
-                        }
-                    }
+                    unmount_rootfs(Path::new(&meta.bundle), &req.id);
                 }
                 snap.exit_code.unwrap_or(0)
             };
@@ -550,7 +602,9 @@ mod imp {
             let exit_status = {
                 let maybe_rx = {
                     let guard = self.sandboxes.read().await;
-                    guard.get(&req.id).map(|sb| (sb.exit_code, sb.exit_tx.subscribe()))
+                    guard
+                        .get(&req.id)
+                        .map(|sb| (sb.exit_code, sb.exit_tx.subscribe()))
                 };
 
                 if let Some((already, mut rx)) = maybe_rx {

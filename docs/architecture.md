@@ -73,7 +73,8 @@ ENTRYPOINT ["/app/index.js"]
 
 ```text
 /app/
-├── worker.manifest.json   # Optional runtime metadata (compatibilityDate, flags, memoryLimitMb)
+├── wrangler.json          # Optional Cloudflare wrangler.json / wrangler.jsonc (JSON-Schema validated)
 ├── index.js               # ES Module entrypoint
+├── assets/                # Optional static assets (served via workerd native AssetsService)
 └── add.wasm               # Optional WebAssembly module(s)
 ```

@@ -8,13 +8,13 @@ Place application artifacts under your container `WORKDIR` (default `/app`):
 
 ```text
 app/
-├── wrangler.json   # Optional Cloudflare wrangler.json (validated against schemas/wrangler.schema.json)
+├── wrangler.json   # Optional Cloudflare wrangler.json or wrangler.jsonc (validated against schemas/wrangler.schema.json)
 ├── index.js        # Entry ES Module (or worker.mjs)
 ├── assets/         # Optional static assets directory (served by workerd's native AssetsService)
 └── add.wasm        # Optional WebAssembly module(s)
 ```
 
-### `wrangler.json` (Optional, JSON-Schema Validated)
+### `wrangler.json` / `wrangler.jsonc` (Optional, JSON-Schema Validated)
 
 `containerd-shim-workerd` validates `wrangler.json` at container creation time against [`schemas/wrangler.schema.json`](../schemas/wrangler.schema.json):
 

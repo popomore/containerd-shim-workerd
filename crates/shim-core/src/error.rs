@@ -17,7 +17,9 @@ pub enum ShimError {
     #[error("workerd backend error: {0}")]
     Backend(String),
 
-    #[error("memory pool budget exceeded: requested {requested_mb}MiB, available {available_mb}MiB")]
+    #[error(
+        "memory pool budget exceeded: requested {requested_mb}MiB, available {available_mb}MiB"
+    )]
     MemoryBudgetExceeded {
         requested_mb: u64,
         available_mb: u64,

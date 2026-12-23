@@ -43,7 +43,7 @@ pub struct WorkerRegistration {
     pub compatibility_flags: Vec<String>,
     pub modules: BTreeMap<String, String>,
     pub wasm_modules: BTreeMap<String, String>,
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, serde_json::Value>,
     pub assets_binding: Option<String>,
     pub r2_bindings: Vec<String>,
 }
@@ -127,6 +127,18 @@ pub fn pick_free_local_addr() -> Result<String> {
     Ok(listener.local_addr()?.to_string())
 }
 
+/// Configuration for spawning and supervising a shared `workerd` process.
+pub struct WorkerdProcessConfig {
+    pub workerd_bin: PathBuf,
+    pub config_capnp: PathBuf,
+    pub listen_addr: String,
+    pub control_token: String,
+    pub isolate_memory_mb: u64,
+    pub logs: LogRouter,
+    pub runtime_dir: PathBuf,
+    pub cleanup_runtime_dir_on_drop: bool,
+}
+
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
 /// with native `AssetsService`, native `ClusterBucket` (`/workerd/r2.js`), and V8 per-isolate
 /// memory limits (`WORKERD_ISOLATE_MEMORY_MB`).
@@ -169,31 +181,22 @@ impl WorkerdProcessBackend {
         Ok(config_path)
     }
 
-    pub fn with_owned_runtime_dir(
-        workerd_bin: PathBuf,
-        config_capnp: PathBuf,
-        listen_addr: String,
-        control_token: String,
-        isolate_memory_mb: u64,
-        logs: LogRouter,
-        runtime_dir: PathBuf,
-        cleanup_runtime_dir_on_drop: bool,
-    ) -> Self {
+    pub fn new(cfg: WorkerdProcessConfig) -> Self {
         Self {
-            base_url: format!("http://{listen_addr}"),
-            listen_addr,
-            control_token,
-            isolate_memory_mb,
+            base_url: format!("http://{}", cfg.listen_addr),
+            listen_addr: cfg.listen_addr,
+            control_token: cfg.control_token,
+            isolate_memory_mb: cfg.isolate_memory_mb,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
             child: Arc::new(RwLock::new(None)),
-            workerd_bin,
-            config_capnp,
-            runtime_dir,
-            cleanup_runtime_dir_on_drop,
-            logs,
+            workerd_bin: cfg.workerd_bin,
+            config_capnp: cfg.config_capnp,
+            runtime_dir: cfg.runtime_dir,
+            cleanup_runtime_dir_on_drop: cfg.cleanup_runtime_dir_on_drop,
+            logs: cfg.logs,
         }
     }
 
@@ -206,7 +209,10 @@ impl WorkerdProcessBackend {
             .arg(format!("http={}", self.listen_addr))
             .arg(&self.config_capnp)
             .env("SHIM_CONTROL_TOKEN", &self.control_token)
-            .env("WORKERD_ISOLATE_MEMORY_MB", self.isolate_memory_mb.to_string())
+            .env(
+                "WORKERD_ISOLATE_MEMORY_MB",
+                self.isolate_memory_mb.to_string(),
+            )
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -373,7 +379,7 @@ impl WorkerdBackend for WorkerdProcessBackend {
                 .body(reqwest::Body::wrap_stream(req_stream));
 
             for (k, v) in req.headers {
-                if !k.eq_ignore_ascii_case("host") {
+                if !k.eq_ignore_ascii_case("x-workerd-task-id") {
                     builder = builder.header(k, v);
                 }
             }
@@ -452,10 +458,7 @@ impl WorkerdBackend for InMemoryMockBackend {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let generation = reg.generation;
-            self.workers
-                .write()
-                .await
-                .insert(task_id.to_string(), reg);
+            self.workers.write().await.insert(task_id.to_string(), reg);
             self.logs
                 .push(LogEntry {
                     task_id: task_id.to_string(),
@@ -516,8 +519,8 @@ impl WorkerdBackend for InMemoryMockBackend {
                 "generation": reg.generation,
                 "mainModule": reg.main_module,
                 "path": req.path_and_query,
-                "app": reg.env.get("APP_NAME").cloned().unwrap_or_default(),
-                "greeting": reg.env.get("GREETING").cloned().unwrap_or_default(),
+                "app": reg.env.get("APP_NAME").and_then(|v| v.as_str()).unwrap_or_default(),
+                "greeting": reg.env.get("GREETING").and_then(|v| v.as_str()).unwrap_or_default(),
                 "hasSecret": reg.env.contains_key("SECRET_TOKEN"),
                 "wasmCount": reg.wasm_modules.len(),
             });
