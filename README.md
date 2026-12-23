@@ -13,6 +13,7 @@ It is designed to coexist alongside `runc` and `crun` in standard K3s and Kubern
 ## Documentation
 
 - [Architecture Design](docs/architecture.md) — Shared Shim design, Pod CNI NetNS proxying, OCI artifact conventions, and crash recovery.
+- [Building OCI App Images](docs/building-images.md) — Packaging JS/TS ES Modules and Rust/Wasm apps as `FROM scratch` OCI images.
 - [K3s Verification Report](docs/k3s-verification.md) — End-to-end K3s functional verification and 31-Pod density benchmarks on ARM64 Linux.
 
 ## Quick Start
@@ -45,6 +46,28 @@ Restart K3s to load the runtime handler:
 ```bash
 sudo systemctl restart k3s
 ```
+
+### Building an App Image
+
+Package your ES Module (`index.js`), optional `.wasm` files, and optional `worker.manifest.json` under `/app` in a minimal `FROM scratch` image:
+
+```dockerfile
+FROM scratch
+COPY app /app
+ENTRYPOINT ["/app/index.js"]
+```
+
+```bash
+# Build and push to a registry
+docker build --platform linux/arm64 -t registry.example.com/hello:v1 .
+docker push registry.example.com/hello:v1
+
+# Or import directly into K3s without a registry
+docker save registry.example.com/hello:v1 -o hello.tar
+sudo k3s ctr -n k8s.io images import hello.tar
+```
+
+See [Building OCI App Images](docs/building-images.md) for TypeScript bundling, Rust/Wasm modules, and `worker.manifest.json` options.
 
 ### Running an Example
 
