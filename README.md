@@ -70,6 +70,16 @@ Tested on an Apple Silicon Mac Studio Linux ARM64 VM (`k3s-studio`, K3s `v1.36.5
 
 See the full [K3s verification report](docs/k3s-verification.md) for details and known limitations.
 
+## Limitations
+
+`containerd-shim-workerd` targets high-density serverless HTTP and Wasm workloads rather than full OCI container compatibility. Keep these constraints in mind:
+
+- **Not a general-purpose OCI runtime.** Images must package JavaScript/TypeScript (built as ES Modules) or WebAssembly modules under `/app` (with an `ENTRYPOINT` or Pod `command`). Arbitrary Linux ELF binaries, native Node.js addons, shell commands, child processes, raw Linux syscalls, `kubectl exec`, `Exec` probes, and privileged containers are not supported.
+- **Shared-process networking model.** Isolates run inside a shared `workerd` process and do not own independent Linux network namespaces. Inbound HTTP traffic keeps native Pod IPs, `ClusterIP` Services, and HTTP probes via per-Pod `setns` proxies in the shim, but per-Pod outbound attribution (`NetworkPolicy`), generic TCP socket servers, and UDP sockets are restricted or unsupported.
+- **Resource limits and OOM blast radius.** V8 Isolate limits and shim admission budgets cannot fully replace per-container Linux cgroups. Shared runtime overhead and native allocations live at the `workerd` process level, so an extreme OOM in one Isolate can terminate its shared `workerd` process (mitigated by automatic crash recovery and planned multi-pool cgroup sharding).
+- **Logical lifecycle and memory reclamation.** Dynamic Worker Loader manages Isolates as an on-demand execution cache rather than OS processes. `Stop` and `Kill` terminate traffic and evict routes logically, and deleting Pods does not immediately return freed V8/allocator pages to the OS.
+- **Stateful and multi-container workloads.** `StatefulSet`, `PVC`, `emptyDir`, `Sidecar`, `InitContainer`, and multi-container Pods are not yet implemented; storage relies on external bindings (such as S3/R2, KV, or SQLite/D1 adapters).
+
 ## Project guides
 
 [Architecture](docs/architecture.md) · [K3s verification report](docs/k3s-verification.md) · [RuntimeClass example](examples/k3s-runtimeclass.yaml) · [K3s test suite](tests/k3s/manifests.yaml)
