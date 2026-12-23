@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use futures_util::TryStreamExt;
+use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -21,10 +21,14 @@ use tracing::{error, info, warn};
 
 use crate::consts::{defaults, env as env_keys, protocol};
 use crate::error::{Result, ShimError};
+#[cfg(unix)]
+use crate::net::http::{UnixHttpClient, build_unix_http_client};
 use crate::oci::bundle::{R2BucketBinding, WorkerBundleSpec};
 #[cfg(test)]
 use crate::runtime::logs::LogEntry;
 use crate::runtime::logs::LogRouter;
+
+const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,8 +160,8 @@ pub struct WorkerdProcessBackend {
     base_url: String,
     control_token: String,
     isolate_memory_mb: u64,
-    control_client: reqwest::Client,
-    data_client: reqwest::Client,
+    #[cfg(unix)]
+    client: UnixHttpClient,
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
     config_capnp: PathBuf,
@@ -217,26 +221,15 @@ impl WorkerdProcessBackend {
     }
 
     pub fn new(cfg: WorkerdProcessConfig) -> Self {
-        let mut ctrl_builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none());
-        // Data-plane client: never auto-follow 3xx redirects (return Location directly to caller)
-        // and do not impose a 30s total body timeout so SSE / streaming responses run uninterrupted.
-        let mut data_builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none());
         #[cfg(unix)]
-        {
-            ctrl_builder = ctrl_builder.unix_socket(cfg.socket_path.clone());
-            data_builder = data_builder.unix_socket(cfg.socket_path.clone());
-        }
+        let client = build_unix_http_client(cfg.socket_path.clone());
         Self {
             base_url: protocol::WORKERD_UDS_BASE_URL.to_string(),
             socket_path: cfg.socket_path,
             control_token: cfg.control_token,
             isolate_memory_mb: cfg.isolate_memory_mb,
-            control_client: ctrl_builder.build().expect("control reqwest client"),
-            data_client: data_builder.build().expect("data reqwest client"),
+            #[cfg(unix)]
+            client,
             child: Arc::new(RwLock::new(None)),
             workerd_bin: cfg.workerd_bin,
             config_capnp: cfg.config_capnp,
@@ -354,65 +347,101 @@ impl WorkerdBackend for WorkerdProcessBackend {
         reg: WorkerRegistration,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = format!(
-                "{}{}/{task_id}",
-                self.base_url,
-                protocol::PATH_WORKERS_PREFIX
-            );
-            let resp = self
-                .control_client
-                .put(url)
-                .bearer_auth(&self.control_token)
-                .json(&reg)
-                .send()
-                .await
-                .map_err(|e| ShimError::Backend(e.to_string()))?;
-
-            if !resp.status().is_success() {
-                return Err(ShimError::Backend(format!(
-                    "register_worker failed: HTTP {}",
-                    resp.status()
-                )));
+            #[cfg(not(unix))]
+            {
+                let _ = (task_id, reg);
+                return Err(ShimError::Backend("unix sockets required".to_string()));
             }
-            Ok(())
+            #[cfg(unix)]
+            {
+                let url = format!(
+                    "{}{}/{task_id}",
+                    self.base_url,
+                    protocol::PATH_WORKERS_PREFIX
+                );
+                let body = serde_json::to_vec(&reg)?;
+                let req = axum::http::Request::builder()
+                    .method(axum::http::Method::PUT)
+                    .uri(url)
+                    .header("authorization", format!("Bearer {}", self.control_token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .map_err(|e| ShimError::Backend(e.to_string()))?;
+
+                let resp = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, self.client.request(req))
+                    .await
+                    .map_err(|_| ShimError::Backend("register_worker timed out".to_string()))?
+                    .map_err(|e| ShimError::Backend(e.to_string()))?;
+
+                if !resp.status().is_success() {
+                    return Err(ShimError::Backend(format!(
+                        "register_worker failed: HTTP {}",
+                        resp.status()
+                    )));
+                }
+                Ok(())
+            }
         })
     }
 
     fn evict_worker<'a>(&'a self, task_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = format!(
-                "{}{}/{task_id}",
-                self.base_url,
-                protocol::PATH_WORKERS_PREFIX
-            );
-            let resp = self
-                .control_client
-                .delete(url)
-                .bearer_auth(&self.control_token)
-                .send()
-                .await
-                .map_err(|e| ShimError::Backend(e.to_string()))?;
-
-            if !resp.status().is_success() {
-                return Err(ShimError::Backend(format!(
-                    "evict_worker failed: HTTP {}",
-                    resp.status()
-                )));
+            #[cfg(not(unix))]
+            {
+                let _ = task_id;
+                return Err(ShimError::Backend("unix sockets required".to_string()));
             }
-            Ok(())
+            #[cfg(unix)]
+            {
+                let url = format!(
+                    "{}{}/{task_id}",
+                    self.base_url,
+                    protocol::PATH_WORKERS_PREFIX
+                );
+                let req = axum::http::Request::builder()
+                    .method(axum::http::Method::DELETE)
+                    .uri(url)
+                    .header("authorization", format!("Bearer {}", self.control_token))
+                    .body(Body::empty())
+                    .map_err(|e| ShimError::Backend(e.to_string()))?;
+
+                let resp = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, self.client.request(req))
+                    .await
+                    .map_err(|_| ShimError::Backend("evict_worker timed out".to_string()))?
+                    .map_err(|e| ShimError::Backend(e.to_string()))?;
+
+                if !resp.status().is_success() {
+                    return Err(ShimError::Backend(format!(
+                        "evict_worker failed: HTTP {}",
+                        resp.status()
+                    )));
+                }
+                Ok(())
+            }
         })
     }
 
     fn health<'a>(&'a self) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            let url = format!("{}{}", self.base_url, protocol::PATH_HEALTH);
-            let resp = self
-                .control_client
-                .get(url)
-                .bearer_auth(&self.control_token)
-                .send()
-                .await;
-            Ok(matches!(resp, Ok(r) if r.status().is_success()))
+            #[cfg(not(unix))]
+            {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                let url = format!("{}{}", self.base_url, protocol::PATH_HEALTH);
+                let Ok(req) = axum::http::Request::builder()
+                    .method(axum::http::Method::GET)
+                    .uri(url)
+                    .header("authorization", format!("Bearer {}", self.control_token))
+                    .body(Body::empty())
+                else {
+                    return Ok(false);
+                };
+                let resp =
+                    tokio::time::timeout(CONTROL_PLANE_TIMEOUT, self.client.request(req)).await;
+                Ok(matches!(resp, Ok(Ok(r)) if r.status().is_success()))
+            }
         })
     }
 
@@ -422,45 +451,56 @@ impl WorkerdBackend for WorkerdProcessBackend {
         req: ForwardRequest,
     ) -> BoxFuture<'a, Result<ForwardResponse>> {
         Box::pin(async move {
-            let url = format!("{}{}", self.base_url, req.path_and_query);
-            let method = reqwest::Method::from_bytes(req.method.as_bytes())
-                .map_err(|e| ShimError::Backend(e.to_string()))?;
-
-            let req_stream = req.body.into_data_stream();
-            let mut builder = self
-                .data_client
-                .request(method, url)
-                .header(protocol::HEADER_TASK_ID, task_id)
-                .body(reqwest::Body::wrap_stream(req_stream));
-
-            for (k, v) in req.headers {
-                if !k.eq_ignore_ascii_case(protocol::HEADER_TASK_ID) {
-                    builder = builder.header(k, v);
-                }
+            #[cfg(not(unix))]
+            {
+                let _ = (task_id, req);
+                return Err(ShimError::Backend("unix sockets required".to_string()));
             }
+            #[cfg(unix)]
+            {
+                let url = format!("{}{}", self.base_url, req.path_and_query);
+                let method = axum::http::Method::from_bytes(req.method.as_bytes())
+                    .map_err(|e| ShimError::Backend(e.to_string()))?;
 
-            let resp = builder
-                .send()
-                .await
-                .map_err(|e| ShimError::Backend(e.to_string()))?;
+                let mut builder = axum::http::Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .header(protocol::HEADER_TASK_ID, task_id);
 
-            let status = resp.status().as_u16();
-            let headers = resp
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|val| (k.as_str().to_string(), val.to_string()))
+                for (k, v) in req.headers {
+                    if !k.eq_ignore_ascii_case(protocol::HEADER_TASK_ID) {
+                        builder = builder.header(k, v);
+                    }
+                }
+
+                let upstream_req = builder
+                    .body(req.body)
+                    .map_err(|e| ShimError::Backend(e.to_string()))?;
+
+                let resp = self
+                    .client
+                    .request(upstream_req)
+                    .await
+                    .map_err(|e| ShimError::Backend(e.to_string()))?;
+
+                let status = resp.status().as_u16();
+                let headers = resp
+                    .headers()
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.to_str()
+                            .ok()
+                            .map(|val| (k.as_str().to_string(), val.to_string()))
+                    })
+                    .collect();
+                let body = Body::new(resp.into_body().map_err(std::io::Error::other));
+
+                Ok(ForwardResponse {
+                    status,
+                    headers,
+                    body,
                 })
-                .collect();
-            let body_stream = resp.bytes_stream().map_err(std::io::Error::other);
-
-            Ok(ForwardResponse {
-                status,
-                headers,
-                body: Body::from_stream(body_stream),
-            })
+            }
         })
     }
 
