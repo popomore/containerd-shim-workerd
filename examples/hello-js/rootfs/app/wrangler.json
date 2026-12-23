@@ -1,5 +1,5 @@
 {
-  "$schema": "../../../schemas/wrangler.schema.json",
+  "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "hello-js",
   "main": "index.js",
   "compatibility_date": "2026-01-01",

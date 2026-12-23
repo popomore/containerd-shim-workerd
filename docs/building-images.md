@@ -20,7 +20,7 @@ app/
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/popomore/containerd-shim-workerd/main/schemas/wrangler.schema.json",
+  "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "hello-app",
   "main": "worker.mjs",
   "compatibility_date": "2026-01-01",
