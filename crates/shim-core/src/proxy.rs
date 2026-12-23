@@ -19,11 +19,10 @@ struct ProxyState {
     backend: Arc<dyn WorkerdBackend>,
 }
 
-/// Spawns a per-task HTTP ingress proxy on the given `TcpListener`.
+/// Spawns a streaming per-task HTTP ingress proxy on the given `TcpListener`.
 ///
 /// On Linux with K3s/containerd, this `TcpListener` is created inside the Pod's
-/// Network Namespace via `setns` (so it binds directly to the Pod IP + containerPort).
-/// On macOS / local dev, it binds to `127.0.0.1:0` so each logical Pod gets its own port.
+/// Network Namespace via `setns` (binding directly to the Pod IP + containerPort).
 pub async fn spawn_task_proxy(
     task_id: String,
     listener: TcpListener,
@@ -72,21 +71,11 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
         })
         .collect();
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024).await {
-        Ok(b) => b.to_vec(),
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .body(Body::from("request body too large"))
-                .unwrap();
-        }
-    };
-
     let forward_req = ForwardRequest {
         method,
         path_and_query,
         headers,
-        body: body_bytes,
+        body: req.into_body(),
     };
 
     match state.backend.dispatch_http(&state.task_id, forward_req).await {
@@ -101,7 +90,7 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
                     builder = builder.header(name, val);
                 }
             }
-            builder.body(Body::from(resp.body)).unwrap()
+            builder.body(resp.body).unwrap()
         }
         Err(err) => Response::builder()
             .status(StatusCode::BAD_GATEWAY)

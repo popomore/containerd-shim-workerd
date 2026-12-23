@@ -1,103 +1,69 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use base64::Engine;
+use oci_spec::runtime::{LinuxNamespaceType, Spec};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ShimError};
 
-#[derive(Debug, Clone, Deserialize)]
-struct OciConfig {
-    #[serde(default)]
-    process: Option<OciProcess>,
-    #[serde(default)]
-    root: Option<OciRoot>,
-    #[serde(default)]
-    linux: Option<OciLinux>,
-    #[serde(default)]
-    annotations: BTreeMap<String, String>,
+const WRANGLER_SCHEMA_JSON: &str = include_str!("../../../schemas/wrangler.schema.json");
+
+fn wrangler_validator() -> &'static jsonschema::Validator {
+    static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
+    VALIDATOR.get_or_init(|| {
+        let schema: serde_json::Value =
+            serde_json::from_str(WRANGLER_SCHEMA_JSON).expect("valid embedded wrangler schema");
+        jsonschema::validator_for(&schema).expect("compile embedded wrangler schema")
+    })
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct OciProcess {
+/// Subset of the standard Cloudflare `wrangler.json` configuration validated against
+/// `schemas/wrangler.schema.json`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct WranglerConfig {
     #[serde(default)]
-    env: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct OciRoot {
-    path: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct OciLinux {
+    pub name: Option<String>,
     #[serde(default)]
-    resources: Option<OciResources>,
+    pub main: Option<String>,
     #[serde(default)]
-    namespaces: Vec<OciNamespace>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct OciNamespace {
-    #[serde(rename = "type")]
-    ns_type: String,
-    #[serde(default)]
-    path: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct OciResources {
-    #[serde(default)]
-    memory: Option<OciMemory>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct OciMemory {
-    #[serde(default)]
-    limit: Option<u64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkerManifest {
-    #[serde(default = "default_main_module")]
-    pub main_module: String,
-    #[serde(default = "default_compat_date")]
-    pub compatibility_date: String,
+    pub compatibility_date: Option<String>,
     #[serde(default)]
     pub compatibility_flags: Vec<String>,
     #[serde(default)]
-    pub wasm_modules: BTreeMap<String, String>,
-    #[serde(default = "default_memory_limit_mb")]
-    pub memory_limit_mb: u64,
+    pub vars: BTreeMap<String, String>,
     #[serde(default)]
-    pub allow_outbound: bool,
+    pub assets: Option<WranglerAssets>,
+    #[serde(default)]
+    pub r2_buckets: Vec<WranglerR2Bucket>,
+    #[serde(default)]
+    pub limits: Option<WranglerLimits>,
 }
 
-fn default_main_module() -> String {
-    "index.js".to_string()
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WranglerAssets {
+    pub directory: String,
+    #[serde(default = "default_assets_binding")]
+    pub binding: String,
 }
 
-fn default_compat_date() -> String {
-    "2026-01-01".to_string()
+fn default_assets_binding() -> String {
+    "ASSETS".to_string()
 }
 
-fn default_memory_limit_mb() -> u64 {
-    32
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WranglerR2Bucket {
+    pub binding: String,
+    #[serde(default)]
+    pub bucket_name: Option<String>,
 }
 
-impl Default for WorkerManifest {
-    fn default() -> Self {
-        Self {
-            main_module: default_main_module(),
-            compatibility_date: default_compat_date(),
-            compatibility_flags: Vec::new(),
-            wasm_modules: BTreeMap::new(),
-            memory_limit_mb: default_memory_limit_mb(),
-            allow_outbound: false,
-        }
-    }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WranglerLimits {
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
 }
 
 /// Extracted Worker bundle ready to be registered in `workerd`.
@@ -111,144 +77,240 @@ pub struct WorkerBundleSpec {
     pub wasm_modules: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub memory_limit_mb: u64,
-    pub allow_outbound: bool,
     pub container_port: u16,
     pub netns_path: Option<String>,
+    pub assets_root: Option<PathBuf>,
+    pub assets_binding: Option<String>,
+    pub r2_bindings: Vec<String>,
     pub annotations: BTreeMap<String, String>,
 }
 
-/// Quick inspection of OCI `config.json` to detect CRI Pod Sandbox containers
-/// and extract the Pod's Network Namespace path without requiring `/app`.
-pub fn inspect_oci_container_kind(bundle_dir: impl AsRef<Path>) -> Result<(bool, Option<String>)> {
-    let config_path = bundle_dir.as_ref().join("config.json");
-    if !config_path.exists() {
+/// Validates and parses a `wrangler.json` document against `schemas/wrangler.schema.json`.
+pub fn parse_and_validate_wrangler_json(raw: &str, path: &Path) -> Result<WranglerConfig> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let errors: Vec<String> = wrangler_validator()
+        .iter_errors(&value)
+        .map(|e| format!("{} ({})", e, e.instance_path()))
+        .collect();
+    if !errors.is_empty() {
         return Err(ShimError::InvalidBundle {
-            path: bundle_dir.as_ref().display().to_string(),
-            reason: "missing config.json".to_string(),
+            path: path.display().to_string(),
+            reason: format!("wrangler.json schema validation failed: {}", errors.join("; ")),
         });
     }
-    let oci: OciConfig = serde_json::from_str(&fs::read_to_string(&config_path)?)?;
-    let is_sandbox = oci
-        .annotations
-        .get("io.kubernetes.cri.container-type")
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Quick inspection of standard OCI `config.json` to detect CRI Pod Sandbox containers
+/// and extract the Pod's CNI Network Namespace path.
+pub fn inspect_oci_container_kind(bundle_dir: impl AsRef<Path>) -> Result<(bool, Option<String>)> {
+    let config_path = bundle_dir.as_ref().join("config.json");
+    let spec = Spec::load(&config_path).map_err(|e| ShimError::InvalidBundle {
+        path: config_path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let is_sandbox = spec
+        .annotations()
+        .as_ref()
+        .and_then(|a| a.get("io.kubernetes.cri.container-type"))
         .map(|v| v == "sandbox")
         .unwrap_or(false);
-    let netns = oci
-        .linux
-        .as_ref()
-        .and_then(|l| {
-            l.namespaces
-                .iter()
-                .find(|n| n.ns_type == "network")
-                .and_then(|n| n.path.clone())
-        });
+
+    let netns = extract_netns(&spec);
     Ok((is_sandbox, netns))
 }
 
-/// Loads an OCI bundle directory (`config.json` + `rootfs/app/*`) into a `WorkerBundleSpec`.
+/// Loads a standard OCI bundle (`config.json` + `rootfs/<WORKDIR>`) into a `WorkerBundleSpec`.
+///
+/// Follows OCI Runtime Spec (`process.cwd`, `process.args`, `process.env`, `linux.resources`,
+/// `linux.namespaces`) and Cloudflare `wrangler.json` conventions (validated via JSON Schema).
 pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec> {
     let bundle_dir = bundle_dir.as_ref();
     let config_path = bundle_dir.join("config.json");
-    if !config_path.exists() {
-        return Err(ShimError::InvalidBundle {
-            path: bundle_dir.display().to_string(),
-            reason: "missing config.json".to_string(),
-        });
-    }
+    let spec = Spec::load(&config_path).map_err(|e| ShimError::InvalidBundle {
+        path: config_path.display().to_string(),
+        reason: e.to_string(),
+    })?;
 
-    let config_raw = fs::read_to_string(&config_path)?;
-    let oci: OciConfig = serde_json::from_str(&config_raw)?;
-
-    let rootfs_rel = oci
-        .root
+    let rootfs_rel = spec
+        .root()
         .as_ref()
-        .map(|r| r.path.as_str())
-        .unwrap_or("rootfs");
-    let app_dir = bundle_dir.join(rootfs_rel).join("app");
+        .map(|r| r.path().as_path())
+        .unwrap_or_else(|| Path::new("rootfs"));
+    let rootfs_dir = bundle_dir.join(rootfs_rel);
+
+    // Resolve application directory from standard OCI `process.cwd` (WORKDIR), defaulting to `/app`.
+    let cwd_rel = spec
+        .process()
+        .as_ref()
+        .map(|p| p.cwd().to_string_lossy().trim_start_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "app".to_string());
+    let app_dir = rootfs_dir.join(&cwd_rel);
     if !app_dir.is_dir() {
         return Err(ShimError::InvalidBundle {
             path: app_dir.display().to_string(),
-            reason: "missing rootfs/app directory".to_string(),
+            reason: format!("missing application directory '/{cwd_rel}' in rootfs"),
         });
     }
 
-    let manifest_path = app_dir.join("worker.manifest.json");
-    let manifest: WorkerManifest = if manifest_path.exists() {
-        serde_json::from_str(&fs::read_to_string(&manifest_path)?)?
+    // Load and JSON-Schema-validate `wrangler.json` when present.
+    let wrangler_path = app_dir.join("wrangler.json");
+    let wrangler = if wrangler_path.is_file() {
+        let raw = fs::read_to_string(&wrangler_path)?;
+        parse_and_validate_wrangler_json(&raw, &wrangler_path)?
     } else {
-        WorkerManifest::default()
+        WranglerConfig::default()
+    };
+
+    let (assets_root, assets_binding) = match &wrangler.assets {
+        Some(a) => {
+            let dir = app_dir.join(a.directory.trim_start_matches("./"));
+            if !dir.is_dir() {
+                return Err(ShimError::InvalidBundle {
+                    path: dir.display().to_string(),
+                    reason: format!("assets.directory '{}' not found", a.directory),
+                });
+            }
+            (Some(dir), Some(a.binding.clone()))
+        }
+        None => (None, None),
     };
 
     let mut modules = BTreeMap::new();
     let mut wasm_modules = BTreeMap::new();
-    collect_app_files(&app_dir, &app_dir, &mut modules, &mut wasm_modules)?;
+    collect_app_files(
+        &app_dir,
+        &app_dir,
+        assets_root.as_deref(),
+        &mut modules,
+        &mut wasm_modules,
+    )?;
 
-    if !modules.contains_key(&manifest.main_module) {
+    // Determine main module: `wrangler.json` `main` -> OCI `process.args[0]` -> `index.js` / `worker.mjs`.
+    let main_module = wrangler
+        .main
+        .as_deref()
+        .map(|m| m.trim_start_matches("./").to_string())
+        .or_else(|| {
+            spec.process()
+                .as_ref()
+                .and_then(|p| p.args().as_ref())
+                .and_then(|args| args.first())
+                .and_then(|arg| {
+                    let trimmed = arg.trim_start_matches('/');
+                    trimmed
+                        .strip_prefix(&format!("{cwd_rel}/"))
+                        .map(String::from)
+                        .or_else(|| {
+                            Path::new(arg)
+                                .file_name()
+                                .map(|f| f.to_string_lossy().to_string())
+                        })
+                })
+                .filter(|name| modules.contains_key(name))
+        })
+        .unwrap_or_else(|| {
+            if modules.contains_key("index.js") {
+                "index.js".to_string()
+            } else {
+                "worker.mjs".to_string()
+            }
+        });
+
+    if !modules.contains_key(&main_module) {
         return Err(ShimError::InvalidBundle {
             path: app_dir.display().to_string(),
-            reason: format!("mainModule '{}' not found under /app", manifest.main_module),
+            reason: format!("entry module '{main_module}' not found under '/{cwd_rel}'"),
         });
     }
 
-    // Parse OCI process.env ("KEY=VALUE") for ConfigMap/Secret env injection
-    let mut env = BTreeMap::new();
-    if let Some(proc_cfg) = &oci.process {
-        for entry in &proc_cfg.env {
+    // Merge `wrangler.json` `vars` with OCI `process.env` (Kubernetes ConfigMap/Secret env wins).
+    let mut env = wrangler.vars;
+    if let Some(proc_cfg) = spec.process()
+        && let Some(env_list) = proc_cfg.env()
+    {
+        for entry in env_list {
             if let Some((k, v)) = entry.split_once('=') {
                 env.insert(k.to_string(), v.to_string());
             }
         }
     }
 
-    // Prefer OCI cgroup memory limit when explicitly set
-    let memory_limit_mb = oci
-        .linux
-        .as_ref()
-        .and_then(|l| l.resources.as_ref())
-        .and_then(|r| r.memory.as_ref())
-        .and_then(|m| m.limit)
-        .map(|bytes| (bytes / (1024 * 1024)).max(1))
-        .unwrap_or(manifest.memory_limit_mb);
-
-    let container_port = oci
-        .annotations
-        .get("workerd.shim/port")
+    // Standard `PORT` env var (defaults to 8080).
+    let container_port = env
+        .get("PORT")
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(8080);
 
-    let netns_path = oci.linux.as_ref().and_then(|l| {
-        l.namespaces
-            .iter()
-            .find(|n| n.ns_type == "network")
-            .and_then(|n| n.path.clone())
-    });
+    // Prefer OCI cgroup memory limit -> `wrangler.json` `limits.memory_mb` -> 32 MiB default.
+    let memory_limit_mb = spec
+        .linux()
+        .as_ref()
+        .and_then(|l| l.resources().as_ref())
+        .and_then(|r| r.memory().as_ref())
+        .and_then(|m| m.limit())
+        .filter(|&bytes| bytes > 0)
+        .map(|bytes| ((bytes as u64) / (1024 * 1024)).max(1))
+        .or_else(|| wrangler.limits.as_ref().and_then(|l| l.memory_mb))
+        .unwrap_or(32);
+
+    let annotations: BTreeMap<String, String> = spec
+        .annotations()
+        .as_ref()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
 
     Ok(WorkerBundleSpec {
-        main_module: manifest.main_module,
-        compatibility_date: manifest.compatibility_date,
-        compatibility_flags: manifest.compatibility_flags,
+        main_module,
+        compatibility_date: wrangler
+            .compatibility_date
+            .unwrap_or_else(|| "2026-01-01".to_string()),
+        compatibility_flags: wrangler.compatibility_flags,
         modules,
         wasm_modules,
         env,
         memory_limit_mb,
-        allow_outbound: manifest.allow_outbound,
         container_port,
-        netns_path,
-        annotations: oci.annotations,
+        netns_path: extract_netns(&spec),
+        assets_root,
+        assets_binding,
+        r2_bindings: wrangler.r2_buckets.into_iter().map(|b| b.binding).collect(),
+        annotations,
     })
+}
+
+fn extract_netns(spec: &Spec) -> Option<String> {
+    spec.linux()
+        .as_ref()
+        .and_then(|l| l.namespaces().as_ref())
+        .and_then(|ns_list| {
+            ns_list
+                .iter()
+                .find(|n| n.typ() == LinuxNamespaceType::Network)
+                .and_then(|n| n.path().as_ref())
+                .map(|p| p.to_string_lossy().to_string())
+        })
 }
 
 fn collect_app_files(
     base: &Path,
     current: &Path,
+    skip_dir: Option<&Path>,
     modules: &mut BTreeMap<String, String>,
     wasm_modules: &mut BTreeMap<String, String>,
 ) -> Result<()> {
+    if let Some(skip) = skip_dir
+        && current == skip
+    {
+        return Ok(());
+    }
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path: PathBuf = entry.path();
         if path.is_dir() {
-            collect_app_files(base, &path, modules, wasm_modules)?;
+            collect_app_files(base, &path, skip_dir, modules, wasm_modules)?;
             continue;
         }
         let rel = path
@@ -256,10 +318,6 @@ fn collect_app_files(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-
-        if rel == "worker.manifest.json" {
-            continue;
-        }
 
         match path.extension().and_then(|e| e.to_str()) {
             Some("js" | "mjs" | "cjs") => {

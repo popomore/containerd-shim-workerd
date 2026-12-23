@@ -1,6 +1,9 @@
 // Host Dispatcher Worker running inside vanilla `workerd --experimental`.
 // Uses `env.LOADER` (Dynamic Worker Loader) to manage multiple Pod Workers
-// inside a shared V8 Isolate pool without modifying workerd source code.
+// inside a shared V8 Isolate pool, backed by workerd's native AssetsService
+// and native ClusterBucket (/workerd/r2.js) without modifying workerd source code.
+
+import { WorkerEntrypoint } from "cloudflare:workers";
 
 /** @type {Map<string, any>} */
 const registry = new Map();
@@ -28,9 +31,9 @@ function checkControlAuth(request, env) {
 function buildModules(spec) {
   const modules = {};
   for (const [name, source] of Object.entries(spec.modules || {})) {
-    modules[name] = source;
+    // Explicit `{ js: source }` supports both `.js` and `.mjs` entrypoints
+    modules[name] = { js: source };
   }
-  // Decode base64-encoded Wasm modules if present
   for (const [name, b64] of Object.entries(spec.wasmModules || {})) {
     const binStr = atob(b64);
     const bytes = new Uint8Array(binStr.length);
@@ -40,6 +43,68 @@ function buildModules(spec) {
     modules[name] = { wasm: bytes };
   }
   return modules;
+}
+
+/**
+ * Thin per-Pod AssetWorker proxy delegating to workerd's native `AssetsService`
+ * via per-task symlinks under `<runtime_dir>/assets/<taskId>`.
+ */
+export class AssetProxy extends WorkerEntrypoint {
+  async fetch(request) {
+    const taskId = this.ctx.props?.taskId;
+    if (!taskId) return new Response("assets unavailable", { status: 503 });
+    const url = new URL(request.url);
+    const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
+    const targetUrl = new URL(`http://assets/${encodeURIComponent(taskId)}${pathname}${url.search}`);
+    return this.env.NATIVE_ASSETS.fetch(new Request(targetUrl, request));
+  }
+}
+
+/**
+ * Thin key-prefixed R2Bucket proxy delegating to workerd's native `ClusterBucket`
+ * + bundled `/workerd/r2.js` implementation.
+ */
+export class R2Proxy extends WorkerEntrypoint {
+  #prefix() {
+    const { taskId, binding } = this.ctx.props || {};
+    return `${taskId}/${binding}/`;
+  }
+
+  #key(k) {
+    return `${this.#prefix()}${String(k).replace(/^\/+/, "")}`;
+  }
+
+  async head(key) {
+    return this.env.NATIVE_R2.head(this.#key(key));
+  }
+
+  async get(key, options) {
+    return this.env.NATIVE_R2.get(this.#key(key), options);
+  }
+
+  async put(key, value, options) {
+    return this.env.NATIVE_R2.put(this.#key(key), value, options);
+  }
+
+  async delete(key) {
+    const keys = Array.isArray(key) ? key.map((k) => this.#key(k)) : this.#key(key);
+    return this.env.NATIVE_R2.delete(keys);
+  }
+
+  async list(options = {}) {
+    const base = this.#prefix();
+    const res = await this.env.NATIVE_R2.list({
+      ...options,
+      prefix: `${base}${options.prefix || ""}`,
+    });
+    return {
+      ...res,
+      objects: (res.objects || []).map((o) => ({
+        ...o,
+        key: o.key.startsWith(base) ? o.key.slice(base.length) : o.key,
+      })),
+    };
+  }
 }
 
 export default {
@@ -92,15 +157,24 @@ export default {
     }
 
     const cacheKey = `${taskId}:g${spec.generation}`;
-    const worker = env.LOADER.get(cacheKey, () => ({
-      compatibilityDate: spec.compatibilityDate || "2026-01-01",
-      compatibilityFlags: spec.compatibilityFlags || [],
-      mainModule: spec.mainModule || "index.js",
-      modules: buildModules(spec),
-      env: spec.env || {},
-      // MVP: block default outbound internet access if policy denies it
-      globalOutbound: spec.allowOutbound === false ? null : undefined,
-    }));
+    const worker = env.LOADER.get(cacheKey, () => {
+      const workerEnv = { ...(spec.env || {}) };
+      if (spec.assetsBinding && ctx?.exports?.AssetProxy) {
+        workerEnv[spec.assetsBinding] = ctx.exports.AssetProxy({ props: { taskId } });
+      }
+      if (Array.isArray(spec.r2Bindings) && ctx?.exports?.R2Proxy) {
+        for (const binding of spec.r2Bindings) {
+          workerEnv[binding] = ctx.exports.R2Proxy({ props: { taskId, binding } });
+        }
+      }
+      return {
+        compatibilityDate: spec.compatibilityDate || "2026-01-01",
+        compatibilityFlags: spec.compatibilityFlags || [],
+        mainModule: spec.mainModule || "index.js",
+        modules: buildModules(spec),
+        env: workerEnv,
+      };
+    });
 
     try {
       const forwardedHeaders = new Headers(request.headers);

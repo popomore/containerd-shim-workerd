@@ -37,9 +37,6 @@ impl Default for EngineConfig {
 }
 
 /// Core orchestrator for the shared `workerd` containerd Runtime v2 Shim.
-///
-/// Platform-agnostic: used by `shim-containerd` on Linux (via TTRPC) and by the
-/// local dev server/CLI on macOS & Linux.
 #[derive(Clone)]
 pub struct SharedShimEngine {
     config: EngineConfig,
@@ -66,7 +63,8 @@ impl SharedShimEngine {
         self.tasks.subscribe_events()
     }
 
-    /// Runtime v2 `Create`: extracts OCI bundle, validates memory budget, registers logical task.
+    /// Runtime v2 `Create`: loads standard OCI bundle (`config.json` + `wrangler.json`),
+    /// enforces memory budget, and registers logical task.
     pub async fn create_task(
         &self,
         id: impl Into<String>,
@@ -101,10 +99,8 @@ impl SharedShimEngine {
         Ok(snap)
     }
 
-    /// Runtime v2 `Start`: registers worker in `workerd` and binds Pod HTTP ingress proxy.
-    ///
-    /// Pass `listener = None` in local mode (binds `127.0.0.1:0`), or a pre-bound
-    /// Pod-NetNS `TcpListener` on Linux.
+    /// Runtime v2 `Start`: links native `AssetsService` directory (when declared),
+    /// registers worker in `workerd`, and starts the streaming Pod HTTP ingress proxy.
     pub async fn start_task(
         &self,
         id: &str,
@@ -123,6 +119,10 @@ impl SharedShimEngine {
             }
             (rec.spec.clone(), rec.generation)
         };
+
+        if let Some(assets_root) = &spec.assets_root {
+            self.backend.link_assets(id, assets_root)?;
+        }
 
         let reg = WorkerRegistration::from_spec(&spec, generation);
         self.backend.register_worker(id, reg).await?;
@@ -170,6 +170,12 @@ impl SharedShimEngine {
         };
 
         let new_spec = load_oci_bundle(&bundle_path)?;
+        if let Some(assets_root) = &new_spec.assets_root {
+            self.backend.link_assets(id, assets_root)?;
+        } else {
+            self.backend.unlink_assets(id);
+        }
+
         let reg = WorkerRegistration::from_spec(&new_spec, next_gen);
         self.backend.register_worker(id, reg).await?;
 
@@ -206,7 +212,7 @@ impl SharedShimEngine {
         if let Some(tx) = shutdown {
             let _ = tx.send(());
         }
-        // Best-effort route eviction in workerd
+        self.logs.close_fifos(id).await;
         if let Err(e) = self.backend.evict_worker(id).await {
             warn!(task_id = %id, "evict_worker during kill failed: {e}");
         }
@@ -218,7 +224,7 @@ impl SharedShimEngine {
         self.tasks.get_snapshot(id).await
     }
 
-    /// Runtime v2 `Delete`: removes stopped task metadata and log buffer.
+    /// Runtime v2 `Delete`: removes stopped task metadata, asset symlink, and log buffer.
     pub async fn delete_task(&self, id: &str) -> Result<TaskStateSnapshot> {
         let snap = {
             let mut guard = self.tasks.write_map().await;
@@ -235,6 +241,7 @@ impl SharedShimEngine {
             rec.snapshot()
         };
 
+        self.backend.unlink_assets(id);
         self.logs.remove_task(id).await;
         self.tasks.emit(TaskEvent::Deleted { id: id.to_string() });
         Ok(snap)
@@ -275,7 +282,12 @@ impl SharedShimEngine {
             guard
                 .values()
                 .filter(|t| t.status == TaskStatus::Running)
-                .map(|t| (t.id.clone(), WorkerRegistration::from_spec(&t.spec, t.generation)))
+                .map(|t| {
+                    (
+                        t.id.clone(),
+                        WorkerRegistration::from_spec(&t.spec, t.generation),
+                    )
+                })
                 .collect()
         };
 
@@ -308,12 +320,13 @@ impl SharedShimEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::workerd::InMemoryMockBackend;
 
     fn sample_bundle_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/hello-js")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-js")
     }
 
     #[tokio::test]
@@ -329,7 +342,6 @@ mod tests {
             logs,
         );
 
-        // 1. Create & Start
         let created = engine
             .create_task("pod-a", sample_bundle_path())
             .await
@@ -341,7 +353,6 @@ mod tests {
         assert_eq!(started.status, TaskStatus::Running);
         let addr = started.listen_addr.expect("proxy listen addr");
 
-        // 2. HTTP Readiness Probe & Data Plane Request
         let client = reqwest::Client::new();
         let probe = client
             .get(format!("http://{addr}/healthz"))
@@ -362,11 +373,9 @@ mod tests {
         assert_eq!(json["hasSecret"], true);
         assert_eq!(json["generation"], 1);
 
-        // 3. Rolling update (generation bump)
         let restarted = engine.restart_task("pod-a").await.unwrap();
         assert_eq!(restarted.generation, 2);
 
-        // 4. Memory budget enforcement (pool is 64MiB; pod-a uses 32, pod-b uses 32, pod-c fails)
         engine
             .create_task("pod-b", sample_bundle_path())
             .await
@@ -377,18 +386,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ShimError::MemoryBudgetExceeded { .. }));
 
-        // 5. Simulate workerd crash & Resync recovery
         backend.simulate_crash().await;
         assert_eq!(backend.registered_count().await, 0);
         let recovered = engine.handle_backend_crash().await.unwrap();
-        assert_eq!(recovered, 1); // pod-a was Running
+        assert_eq!(recovered, 1);
         assert_eq!(backend.registered_count().await, 1);
 
-        // 6. kubectl logs tailing
         let entries = engine.tail_logs("pod-a", 10).await;
         assert!(!entries.is_empty());
 
-        // 7. Wait + Kill + Delete
         let engine_wait = engine.clone();
         let wait_handle = tokio::spawn(async move { engine_wait.wait_task("pod-a").await });
         tokio::task::yield_now().await;
@@ -430,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_workerd_config_generates_runtime_files() {
+    fn embedded_workerd_config_generates_runtime_files_and_cleans_on_drop() {
         let token = crate::workerd::generate_random_token().unwrap();
         assert_eq!(token.len(), 64);
 
@@ -440,8 +446,11 @@ mod tests {
 
         let capnp = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
+        assert!(capnp.contains("bundled = \"/workerd/r2.js\""));
         assert!(!capnp.contains(&token), "control token must not be written to disk");
         assert!(dir.join("dispatcher.js").is_file());
+        assert!(dir.join("assets").is_dir());
+        assert!(dir.join("r2-mounts/r2").is_dir());
 
         {
             let _backend = crate::workerd::WorkerdProcessBackend::with_owned_runtime_dir(
@@ -449,10 +458,43 @@ mod tests {
                 cfg_path,
                 "127.0.0.1:19999".to_string(),
                 token,
+                128,
                 LogRouter::new(),
-                Some(dir.clone()),
+                dir.clone(),
+                true,
             );
         }
         assert!(!dir.exists(), "owned runtime dir should be cleaned up on drop");
+    }
+
+    #[test]
+    fn wrangler_json_schema_validation_accepts_valid_and_rejects_invalid() {
+        let valid = r#"{
+            "name": "studio",
+            "main": "worker.mjs",
+            "compatibility_date": "2026-10-29",
+            "compatibility_flags": ["fetch_redirect_error"],
+            "assets": { "directory": "assets", "binding": "ASSETS" },
+            "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "studio-blobs" }],
+            "limits": { "memory_mb": 128 }
+        }"#;
+        let parsed =
+            crate::bundle::parse_and_validate_wrangler_json(valid, Path::new("wrangler.json"))
+                .unwrap();
+        assert_eq!(parsed.main.as_deref(), Some("worker.mjs"));
+        assert_eq!(parsed.r2_buckets.len(), 1);
+        assert_eq!(parsed.r2_buckets[0].binding, "BLOBS");
+
+        // Invalid compatibility_date format & out-of-range memory_mb must fail JSON Schema validation
+        let invalid = r#"{
+            "compatibility_date": "2026/10/29",
+            "limits": { "memory_mb": 99999 }
+        }"#;
+        let err =
+            crate::bundle::parse_and_validate_wrangler_json(invalid, Path::new("wrangler.json"))
+                .unwrap_err();
+        assert!(
+            matches!(err, ShimError::InvalidBundle { ref reason, .. } if reason.contains("schema validation failed"))
+        );
     }
 }
