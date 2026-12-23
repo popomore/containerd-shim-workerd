@@ -121,7 +121,16 @@ pub struct WorkerdProcessBackend {
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
     config_capnp: PathBuf,
+    owned_runtime_dir: Option<PathBuf>,
     logs: LogRouter,
+}
+
+impl Drop for WorkerdProcessBackend {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.owned_runtime_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl WorkerdProcessBackend {
@@ -186,6 +195,24 @@ const dispatcherWorker :Workerd.Worker = (
         control_token: String,
         logs: LogRouter,
     ) -> Self {
+        Self::with_owned_runtime_dir(
+            workerd_bin,
+            config_capnp,
+            listen_addr,
+            control_token,
+            logs,
+            None,
+        )
+    }
+
+    pub fn with_owned_runtime_dir(
+        workerd_bin: PathBuf,
+        config_capnp: PathBuf,
+        listen_addr: String,
+        control_token: String,
+        logs: LogRouter,
+        owned_runtime_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             base_url: format!("http://{listen_addr}"),
             control_token,
@@ -196,6 +223,7 @@ const dispatcherWorker :Workerd.Worker = (
             child: Arc::new(RwLock::new(None)),
             workerd_bin,
             config_capnp,
+            owned_runtime_dir,
             logs,
         }
     }

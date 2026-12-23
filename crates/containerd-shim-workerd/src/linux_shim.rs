@@ -139,32 +139,35 @@ mod imp {
                 })
             });
 
-            let config_capnp = match std::env::var("WORKERD_CONFIG") {
-                Ok(path) if !path.is_empty() => PathBuf::from(path),
+            let (config_capnp, owned_runtime_dir) = match std::env::var("WORKERD_CONFIG") {
+                Ok(path) if !path.is_empty() => (PathBuf::from(path), None),
                 _ => {
-                    let runtime_dir = PathBuf::from(
+                    let base_dir = PathBuf::from(
                         std::env::var("WORKERD_RUNTIME_DIR")
                             .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
                     );
-                    WorkerdProcessBackend::prepare_embedded_config(
-                        &runtime_dir,
+                    let proc_dir = base_dir.join(format!("pid-{}", std::process::id()));
+                    let cfg = WorkerdProcessBackend::prepare_embedded_config(
+                        &proc_dir,
                         &listen_addr,
                         &token,
                     )
                     .unwrap_or_else(|e| {
                         error!("failed to prepare embedded workerd config: {e}");
-                        runtime_dir.join("config.capnp")
-                    })
+                        proc_dir.join("config.capnp")
+                    });
+                    (cfg, Some(proc_dir))
                 }
             };
 
             let logs = LogRouter::new();
-            let backend = Arc::new(WorkerdProcessBackend::new(
+            let backend = Arc::new(WorkerdProcessBackend::with_owned_runtime_dir(
                 PathBuf::from(workerd_bin),
                 config_capnp,
                 listen_addr,
                 token,
                 logs.clone(),
+                owned_runtime_dir,
             ));
 
             if let Err(e) = backend.start().await {

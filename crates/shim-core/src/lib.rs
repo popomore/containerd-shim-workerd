@@ -447,6 +447,16 @@ mod tests {
         assert!(capnp.contains(&token));
         assert!(dir.join("dispatcher.js").is_file());
 
-        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let _backend = crate::workerd::WorkerdProcessBackend::with_owned_runtime_dir(
+                PathBuf::from("workerd"),
+                cfg_path,
+                "127.0.0.1:19999".to_string(),
+                token,
+                LogRouter::new(),
+                Some(dir.clone()),
+            );
+        }
+        assert!(!dir.exists(), "owned runtime dir should be cleaned up on drop");
     }
 }
