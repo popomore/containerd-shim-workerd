@@ -54,6 +54,7 @@ use tracing::{debug, warn};
 use crate::consts::protocol;
 #[cfg(unix)]
 use crate::error::Result;
+use crate::net::http::{is_hop_by_hop, spawn_upgrade_bridge, text_response};
 use crate::oci::task::{TaskNetworkContext, TaskStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -511,24 +512,6 @@ async fn bundle_handler(
     }
 }
 
-fn is_hop_by_hop(name: &str, preserve_upgrade: bool) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if preserve_upgrade && matches!(lower.as_str(), "connection" | "upgrade") {
-        return false;
-    }
-    matches!(
-        lower.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
-}
-
 #[allow(dead_code)]
 async fn outbound_handler(
     State(state): State<OutboundState>,
@@ -749,17 +732,12 @@ async fn handle_outbound_upgrade(
                 }
             }
             let upstream_upgrade = hyper::upgrade::on(&mut resp);
-            let tid = task_id.to_string();
-            tokio::spawn(async move {
-                match tokio::try_join!(client_upgrade, upstream_upgrade) {
-                    Ok((client_io, upstream_io)) => {
-                        let mut c = TokioIo::new(client_io);
-                        let mut u = TokioIo::new(upstream_io);
-                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
-                    }
-                    Err(e) => debug!(task_id = %tid, "outbound upgrade bridge error: {e}"),
-                }
-            });
+            spawn_upgrade_bridge(
+                "outbound",
+                task_id.to_string(),
+                client_upgrade,
+                upstream_upgrade,
+            );
             out.body(Body::empty()).unwrap()
         }
         Ok(resp) => {
@@ -777,14 +755,6 @@ async fn handle_outbound_upgrade(
             &format!("upgrade send failed: {e}"),
         ),
     }
-}
-
-fn text_response(status: StatusCode, msg: &str) -> Response<Body> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "text/plain; charset=utf-8")
-        .body(Body::from(msg.to_string()))
-        .unwrap()
 }
 
 #[cfg(test)]
@@ -856,54 +826,72 @@ mod tests {
         .await
         .unwrap();
 
-        let uds_client = reqwest::Client::builder()
-            .unix_socket(sock_path.clone())
-            .build()
-            .unwrap();
+        let uds_client = crate::net::http::build_unix_http_client(sock_path.clone());
 
         // 1. Lazy bundle endpoint security & happy path
         let unauth = uds_client
-            .get("http://shim-outbound/_shim/bundle/pod-out")
-            .send()
+            .request(
+                Request::builder()
+                    .uri("http://shim-outbound/_shim/bundle/pod-out")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(unauth.status(), 401);
 
         let ssrf = uds_client
-            .get("http://shim-outbound/_shim/bundle/pod-out")
-            .header("authorization", "Bearer secret-token")
-            .header(
-                protocol::HEADER_TARGET_URL,
-                "http://shim-outbound/_shim/bundle/pod-out",
+            .request(
+                Request::builder()
+                    .uri("http://shim-outbound/_shim/bundle/pod-out")
+                    .header("authorization", "Bearer secret-token")
+                    .header(
+                        protocol::HEADER_TARGET_URL,
+                        "http://shim-outbound/_shim/bundle/pod-out",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
             )
-            .send()
             .await
             .unwrap();
         assert_eq!(ssrf.status(), 403);
 
         let missing_bundle = uds_client
-            .get("http://shim-outbound/_shim/bundle/no-such-task")
-            .header("authorization", "Bearer secret-token")
-            .send()
+            .request(
+                Request::builder()
+                    .uri("http://shim-outbound/_shim/bundle/no-such-task")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(missing_bundle.status(), 404);
 
         let ok_bundle = uds_client
-            .get("http://shim-outbound/_shim/bundle/pod-out")
-            .header("authorization", "Bearer secret-token")
-            .send()
+            .request(
+                Request::builder()
+                    .uri("http://shim-outbound/_shim/bundle/pod-out")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(ok_bundle.status(), 200);
-        let bundle_json: serde_json::Value = ok_bundle.json().await.unwrap();
+        let bundle_bytes = ok_bundle.into_body().collect().await.unwrap().to_bytes();
+        let bundle_json: serde_json::Value = serde_json::from_slice(&bundle_bytes).unwrap();
         assert!(bundle_json["modules"]["index.js"].is_string());
 
         // 2. Outbound request validation errors
         assert_eq!(
             uds_client
-                .get("http://shim-outbound/")
-                .send()
+                .request(
+                    Request::builder()
+                        .uri("http://shim-outbound/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap()
                 .status(),
@@ -911,9 +899,13 @@ mod tests {
         );
         assert_eq!(
             uds_client
-                .get("http://shim-outbound/")
-                .header(protocol::HEADER_TASK_ID, "pod-out")
-                .send()
+                .request(
+                    Request::builder()
+                        .uri("http://shim-outbound/")
+                        .header(protocol::HEADER_TASK_ID, "pod-out")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap()
                 .status(),
@@ -921,10 +913,14 @@ mod tests {
         );
         assert_eq!(
             uds_client
-                .get("http://shim-outbound/")
-                .header(protocol::HEADER_TASK_ID, "pod-out")
-                .header(protocol::HEADER_TARGET_URL, "ftp://example.com/file")
-                .send()
+                .request(
+                    Request::builder()
+                        .uri("http://shim-outbound/")
+                        .header(protocol::HEADER_TASK_ID, "pod-out")
+                        .header(protocol::HEADER_TARGET_URL, "ftp://example.com/file")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap()
                 .status(),
@@ -932,10 +928,14 @@ mod tests {
         );
         assert_eq!(
             uds_client
-                .get("http://shim-outbound/")
-                .header(protocol::HEADER_TASK_ID, "unknown-task")
-                .header(protocol::HEADER_TARGET_URL, "http://127.0.0.1:80/")
-                .send()
+                .request(
+                    Request::builder()
+                        .uri("http://shim-outbound/")
+                        .header(protocol::HEADER_TASK_ID, "unknown-task")
+                        .header(protocol::HEADER_TARGET_URL, "http://127.0.0.1:80/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap()
                 .status(),
@@ -959,17 +959,22 @@ mod tests {
 
         for _ in 0..2 {
             let resp = uds_client
-                .get("http://shim-outbound/")
-                .header(protocol::HEADER_TASK_ID, "pod-out")
-                .header(
-                    protocol::HEADER_TARGET_URL,
-                    format!("http://{upstream_addr}/echo"),
+                .request(
+                    Request::builder()
+                        .uri("http://shim-outbound/")
+                        .header(protocol::HEADER_TASK_ID, "pod-out")
+                        .header(
+                            protocol::HEADER_TARGET_URL,
+                            format!("http://{upstream_addr}/echo"),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
                 )
-                .send()
                 .await
                 .unwrap();
             assert_eq!(resp.status(), 200);
-            assert_eq!(resp.text().await.unwrap(), "echo:internal=false");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&bytes[..], b"echo:internal=false");
         }
 
         // 4. Outbound WebSocket upgrade bridging over UDS -> upstream TCP
