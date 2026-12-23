@@ -786,3 +786,224 @@ fn text_response(status: StatusCode, msg: &str) -> Response<Body> {
         .body(Body::from(msg.to_string()))
         .unwrap()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::oci::bundle::TaskBundleMeta;
+    use crate::oci::task::{TaskRecord, TaskStatus};
+
+    #[test]
+    fn parse_resolv_conf_bytes_handles_valid_and_empty_configs() {
+        assert!(parse_resolv_conf_bytes(b"# empty\n").is_none());
+
+        let (cfg, opts) = parse_resolv_conf_bytes(
+            b"nameserver 10.245.0.10\nsearch -- default.svc.cluster.local svc.cluster.local\noptions ndots:5 timeout:2 attempts:3 edns0\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.name_servers().len(), 1);
+        assert_eq!(cfg.search().len(), 2);
+        assert_eq!(opts.ndots, 5);
+        assert_eq!(opts.timeout, Duration::from_secs(2));
+        assert_eq!(opts.attempts, 3);
+        assert!(opts.edns0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outbound_proxy_serves_authenticated_bundles_and_pooled_http_over_uds() {
+        let sock_path =
+            std::env::temp_dir().join(format!("workerd-outbound-test-{}.sock", std::process::id()));
+        let bundle_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-js");
+
+        let tasks = TaskStore::new();
+        let (exit_tx, _) = watch::channel(None);
+        tasks
+            .insert(TaskRecord {
+                id: "pod-out".to_string(),
+                bundle_path: bundle_dir,
+                meta: TaskBundleMeta {
+                    memory_limit_mb: 32,
+                    container_port: 8080,
+                    netns_path: None,
+                    resolv_conf_path: None,
+                    hosts_path: None,
+                    assets_root: None,
+                    annotations: BTreeMap::new(),
+                },
+                status: TaskStatus::Running,
+                generation: 1,
+                exit_code: None,
+                listen_addr: None,
+                proxy_shutdown: None,
+                exit_tx,
+            })
+            .await
+            .unwrap();
+
+        let pools = OutboundPoolRegistry::new();
+        spawn_outbound_proxy(
+            sock_path.clone(),
+            tasks.clone(),
+            pools.clone(),
+            "secret-token".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let uds_client = reqwest::Client::builder()
+            .unix_socket(sock_path.clone())
+            .build()
+            .unwrap();
+
+        // 1. Lazy bundle endpoint security & happy path
+        let unauth = uds_client
+            .get("http://shim-outbound/_shim/bundle/pod-out")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        let ssrf = uds_client
+            .get("http://shim-outbound/_shim/bundle/pod-out")
+            .header("authorization", "Bearer secret-token")
+            .header(
+                protocol::HEADER_TARGET_URL,
+                "http://shim-outbound/_shim/bundle/pod-out",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssrf.status(), 403);
+
+        let missing_bundle = uds_client
+            .get("http://shim-outbound/_shim/bundle/no-such-task")
+            .header("authorization", "Bearer secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_bundle.status(), 404);
+
+        let ok_bundle = uds_client
+            .get("http://shim-outbound/_shim/bundle/pod-out")
+            .header("authorization", "Bearer secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_bundle.status(), 200);
+        let bundle_json: serde_json::Value = ok_bundle.json().await.unwrap();
+        assert!(bundle_json["modules"]["index.js"].is_string());
+
+        // 2. Outbound request validation errors
+        assert_eq!(
+            uds_client
+                .get("http://shim-outbound/")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            uds_client
+                .get("http://shim-outbound/")
+                .header(protocol::HEADER_TASK_ID, "pod-out")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            uds_client
+                .get("http://shim-outbound/")
+                .header(protocol::HEADER_TASK_ID, "pod-out")
+                .header(protocol::HEADER_TARGET_URL, "ftp://example.com/file")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            uds_client
+                .get("http://shim-outbound/")
+                .header(protocol::HEADER_TASK_ID, "unknown-task")
+                .header(protocol::HEADER_TARGET_URL, "http://127.0.0.1:80/")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+
+        // 3. Real pooled HTTP proxy round-trip to a local upstream server
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_app = Router::new().route(
+            "/echo",
+            get(|req: Request<Body>| async move {
+                let has_internal = req.headers().contains_key(protocol::HEADER_TASK_ID)
+                    || req.headers().contains_key(protocol::HEADER_TARGET_URL);
+                format!("echo:internal={has_internal}")
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        for _ in 0..2 {
+            let resp = uds_client
+                .get("http://shim-outbound/")
+                .header(protocol::HEADER_TASK_ID, "pod-out")
+                .header(
+                    protocol::HEADER_TARGET_URL,
+                    format!("http://{upstream_addr}/echo"),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.text().await.unwrap(), "echo:internal=false");
+        }
+
+        // 4. Outbound WebSocket upgrade bridging over UDS -> upstream TCP
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = ws_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let m = conn.read(&mut buf).await.unwrap();
+            conn.write_all(b"ws:").await.unwrap();
+            conn.write_all(&buf[..m]).await.unwrap();
+        });
+
+        let mut raw_uds = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let upgrade_req = format!(
+            "GET / HTTP/1.1\r\nHost: shim-outbound\r\n{}: pod-out\r\n{}: http://{ws_addr}/ws\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            protocol::HEADER_TASK_ID,
+            protocol::HEADER_TARGET_URL
+        );
+        raw_uds.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = raw_uds.read(&mut resp_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf[..n]).starts_with("HTTP/1.1 101"));
+        raw_uds.write_all(b"hi").await.unwrap();
+        let m = raw_uds.read(&mut resp_buf).await.unwrap();
+        assert_eq!(&resp_buf[..m], b"ws:hi");
+
+        pools.evict("pod-out").await;
+        let _ = std::fs::remove_file(&sock_path);
+    }
+}

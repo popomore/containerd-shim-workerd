@@ -150,3 +150,88 @@ fn spawn_fifo_writer(fifo_path: PathBuf) -> mpsc::UnboundedSender<String> {
     });
     tx
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn log_router_ingests_json_routes_stdout_stderr_and_evicts_ring_buffer() {
+        let dir = std::env::temp_dir().join(format!("workerd-logs-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stdout_path = dir.join("stdout.log");
+        let stderr_path = dir.join("stderr.log");
+        std::fs::write(&stdout_path, "").unwrap();
+        std::fs::write(&stderr_path, "").unwrap();
+
+        let router = LogRouter::new();
+        router
+            .attach_fifos(
+                "task-1".to_string(),
+                Some(stdout_path.clone()),
+                Some(stderr_path.clone()),
+            )
+            .await;
+
+        // Plain non-JSON line returns false
+        assert!(!router.ingest_line("plain workerd output").await);
+        // JSON with __shim_log=false returns false
+        assert!(
+            !router
+                .ingest_line(
+                    r#"{"__shim_log":false,"task_id":"task-1","level":"info","ts":"t","msg":"no"}"#
+                )
+                .await
+        );
+
+        // Valid info and error lines route to stdout and stderr respectively
+        assert!(
+            router
+                .ingest_line(
+                    r#"{"__shim_log":true,"task_id":"task-1","level":"info","ts":"t1","msg":"hello-out"}"#
+                )
+                .await
+        );
+        assert!(
+            router
+                .ingest_line(
+                    r#"{"__shim_log":true,"task_id":"task-1","level":"error","ts":"t2","msg":"boom-err"}"#
+                )
+                .await
+        );
+
+        // Close FIFOs so writers flush and exit while ring buffer stays intact
+        router.close_fifos("task-1").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(
+            std::fs::read_to_string(&stdout_path).unwrap(),
+            "hello-out\n"
+        );
+        assert_eq!(std::fs::read_to_string(&stderr_path).unwrap(), "boom-err\n");
+        assert_eq!(router.tail("task-1", 10).await.len(), 2);
+        assert!(router.tail("missing", 10).await.is_empty());
+
+        // Ring buffer caps at MAX_LINES_PER_TASK (512)
+        for i in 0..(MAX_LINES_PER_TASK + 20) {
+            router
+                .push(LogEntry {
+                    task_id: "task-1".to_string(),
+                    level: "info".to_string(),
+                    ts: "ts".to_string(),
+                    msg: format!("line-{i}"),
+                })
+                .await;
+        }
+        let all = router.tail("task-1", MAX_LINES_PER_TASK + 100).await;
+        assert_eq!(all.len(), MAX_LINES_PER_TASK);
+        assert_eq!(
+            all.last().unwrap().msg,
+            format!("line-{}", MAX_LINES_PER_TASK + 19)
+        );
+
+        router.remove_task("task-1").await;
+        assert!(router.tail("task-1", 10).await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

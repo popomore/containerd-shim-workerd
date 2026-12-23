@@ -597,4 +597,84 @@ mod tests {
             matches!(err, ShimError::InvalidBundle { ref reason, .. } if reason.contains("schema validation failed"))
         );
     }
+
+    #[tokio::test]
+    async fn engine_enforces_state_transitions_events_and_unlimited_budget() {
+        let logs = LogRouter::new();
+        let backend = Arc::new(InMemoryMockBackend::new(logs.clone()));
+        let engine = SharedShimEngine::new(
+            EngineConfig {
+                pool_memory_budget_mb: 0, // unlimited
+                crash_policy: CrashPolicy::Resync,
+            },
+            backend,
+            logs,
+        );
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .create_task("p1", sample_bundle_path())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            TaskEvent::Created { .. }
+        ));
+        assert_eq!(engine.list_tasks().await.len(), 1);
+        assert!(engine.task_bundle_meta("p1").await.is_ok());
+
+        // Cannot restart before start
+        assert!(matches!(
+            engine.restart_task("p1").await,
+            Err(ShimError::InvalidState { .. })
+        ));
+
+        engine
+            .set_task_netns("p1", Some("/var/run/netns/cni-x".to_string()))
+            .await;
+        assert_eq!(
+            engine
+                .task_bundle_meta("p1")
+                .await
+                .unwrap()
+                .netns_path
+                .as_deref(),
+            Some("/var/run/netns/cni-x")
+        );
+
+        engine.start_task("p1", None).await.unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            TaskEvent::Started { .. }
+        ));
+
+        // Cannot start twice or delete while running
+        assert!(matches!(
+            engine.start_task("p1", None).await,
+            Err(ShimError::InvalidState { .. })
+        ));
+        assert!(matches!(
+            engine.delete_task("p1").await,
+            Err(ShimError::InvalidState { .. })
+        ));
+
+        // Unlimited budget allows creating more tasks freely
+        engine
+            .create_task("p2", sample_bundle_path())
+            .await
+            .unwrap();
+        engine
+            .create_task("p3", sample_bundle_path())
+            .await
+            .unwrap();
+        assert_eq!(engine.list_tasks().await.len(), 3);
+
+        engine.kill_task("p1", 0).await.unwrap();
+        // Idempotent kill on stopped task
+        let again = engine.kill_task("p1", 9).await.unwrap();
+        assert_eq!(again.status, TaskStatus::Stopped);
+
+        engine.delete_task("p1").await.unwrap();
+        engine.outbound_pools().evict("p1").await;
+    }
 }

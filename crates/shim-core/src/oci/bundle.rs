@@ -549,3 +549,216 @@ fn collect_app_files(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "workerd-bundle-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_oci_config(dir: &Path, extra_json: serde_json::Value) {
+        let mut base = serde_json::json!({
+            "ociVersion": "1.0.2",
+            "process": {
+                "user": { "uid": 0, "gid": 0 },
+                "args": ["/app/index.js"],
+                "env": ["PORT=9090", "OVERRIDE_VAR=from-k8s"],
+                "cwd": "/app"
+            },
+            "root": { "path": "rootfs" },
+            "linux": {
+                "resources": { "memory": { "limit": 67108864 } },
+                "namespaces": [
+                    { "type": "network", "path": "/var/run/netns/cni-test" }
+                ]
+            },
+            "mounts": [
+                { "destination": "/etc/resolv.conf", "source": "/tmp/pod-resolv.conf" },
+                { "destination": "/etc/hosts", "source": "/tmp/pod-hosts" }
+            ],
+            "annotations": {
+                "io.kubernetes.cri.sandbox-namespace": "prod-ns",
+                "io.kubernetes.cri.sandbox-name": "my-pod"
+            }
+        });
+        if let (Some(base_obj), Some(extra_obj)) = (base.as_object_mut(), extra_json.as_object()) {
+            for (k, v) in extra_obj {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        }
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&base).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn strip_jsonc_preserves_strings_and_strips_comments_and_trailing_commas() {
+        let raw = r#"{
+            // line comment
+            "url": "https://example.com//not-a-comment",
+            "block": "/* also kept */ \"escaped\"",
+            /* block
+               comment */
+            "arr": [1, 2, ],
+        }"#;
+        let cleaned = strip_jsonc(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(parsed["url"], "https://example.com//not-a-comment");
+        assert_eq!(parsed["block"], "/* also kept */ \"escaped\"");
+        assert_eq!(parsed["arr"], serde_json::json!([1, 2]));
+    }
+
+    #[test]
+    fn inspect_oci_container_kind_distinguishes_sandbox_and_app() {
+        let dir = temp_dir("kind");
+        write_oci_config(
+            &dir,
+            serde_json::json!({
+                "annotations": { "io.kubernetes.cri.container-type": "sandbox" }
+            }),
+        );
+        let (is_sb, netns) = inspect_oci_container_kind(&dir).unwrap();
+        assert!(is_sb);
+        assert_eq!(netns.as_deref(), Some("/var/run/netns/cni-test"));
+
+        write_oci_config(&dir, serde_json::json!({ "annotations": {} }));
+        let (is_sb, _) = inspect_oci_container_kind(&dir).unwrap();
+        assert!(!is_sb);
+
+        assert!(inspect_oci_container_kind(dir.join("nonexistent")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_oci_bundle_handles_wrangler_jsonc_assets_r2_wasm_and_skips_node_modules() {
+        let dir = temp_dir("full");
+        let app = dir.join("rootfs/app");
+        fs::create_dir_all(app.join("static")).unwrap();
+        fs::create_dir_all(app.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(app.join(".git")).unwrap();
+
+        fs::write(app.join("worker.mjs"), "export default { fetch() {} };").unwrap();
+        fs::write(app.join("add.wasm"), [0x00, 0x61, 0x73, 0x6d]).unwrap();
+        fs::write(app.join("static/index.html"), "<h1>hi</h1>").unwrap();
+        fs::write(app.join("node_modules/pkg/index.js"), "ignored").unwrap();
+        fs::write(app.join(".git/hook.js"), "ignored").unwrap();
+        fs::write(
+            app.join("wrangler.jsonc"),
+            r#"{
+                // jsonc config
+                "name": "demo",
+                "main": "worker.mjs",
+                "compatibility_date": "2026-05-01",
+                "vars": { "OVERRIDE_VAR": "from-wrangler", "FLAG": true, },
+                "assets": { "directory": "static" },
+                "r2_buckets": [
+                    { "binding": "BLOBS", "bucket_name": "demo-blobs" },
+                    { "binding": "FALLBACK_R2" },
+                ],
+            }"#,
+        )
+        .unwrap();
+        write_oci_config(&dir, serde_json::json!({}));
+
+        let spec = load_oci_bundle(&dir).unwrap();
+        assert_eq!(spec.main_module, "worker.mjs");
+        assert_eq!(spec.compatibility_date, "2026-05-01");
+        assert_eq!(spec.container_port, 9090);
+        assert_eq!(spec.memory_limit_mb, 64);
+        assert_eq!(spec.env["OVERRIDE_VAR"], serde_json::json!("from-k8s"));
+        assert_eq!(spec.env["FLAG"], serde_json::json!(true));
+        assert_eq!(spec.assets_binding.as_deref(), Some("ASSETS"));
+        assert!(spec.assets_root.is_some());
+        assert_eq!(spec.wasm_modules.len(), 1);
+        assert!(spec.modules.contains_key("worker.mjs"));
+        assert!(!spec.modules.contains_key("node_modules/pkg/index.js"));
+        assert!(!spec.modules.contains_key(".git/hook.js"));
+        assert_eq!(
+            spec.r2_buckets,
+            vec![
+                R2BucketBinding {
+                    binding: "BLOBS".to_string(),
+                    scope: "prod-ns/demo-blobs".to_string(),
+                },
+                R2BucketBinding {
+                    binding: "FALLBACK_R2".to_string(),
+                    scope: "prod-ns/demo".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            spec.resolv_conf_path.as_deref(),
+            Some(Path::new("/tmp/pod-resolv.conf"))
+        );
+        assert_eq!(
+            spec.hosts_path.as_deref(),
+            Some(Path::new("/tmp/pod-hosts"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_oci_bundle_works_without_wrangler_and_reports_invalid_bundles() {
+        let dir = temp_dir("no-wrangler");
+        let app = dir.join("rootfs/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("custom.mjs"), "export default {};").unwrap();
+        write_oci_config(
+            &dir,
+            serde_json::json!({
+                "process": {
+                    "user": { "uid": 0, "gid": 0 },
+                    "args": ["/app/custom.mjs"],
+                    "env": [],
+                    "cwd": "/app"
+                },
+                "annotations": {}
+            }),
+        );
+
+        let spec = load_oci_bundle(&dir).unwrap();
+        assert_eq!(spec.main_module, "custom.mjs");
+        assert_eq!(spec.container_port, 8080);
+
+        // Missing assets.directory must fail
+        fs::write(
+            app.join("wrangler.json"),
+            r#"{"assets": {"directory": "missing-dir"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_oci_bundle(&dir),
+            Err(ShimError::InvalidBundle { .. })
+        ));
+
+        // Missing entry module must fail
+        fs::write(app.join("wrangler.json"), r#"{"main": "nope.js"}"#).unwrap();
+        assert!(matches!(
+            load_oci_bundle(&dir),
+            Err(ShimError::InvalidBundle { .. })
+        ));
+
+        // Missing app directory must fail
+        fs::remove_dir_all(&app).unwrap();
+        assert!(matches!(
+            load_oci_bundle(&dir),
+            Err(ShimError::InvalidBundle { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

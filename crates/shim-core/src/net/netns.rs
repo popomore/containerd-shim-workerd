@@ -241,3 +241,26 @@ pub fn bind_udp_socket(netns_path: Option<&Path>, local_addr: SocketAddr) -> io:
     std_udp.set_nonblocking(true)?;
     UdpSocket::from_std(std_udp)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_namespace_tcp_and_udp_socket_helpers_work() {
+        let listener = bind_tcp_listener(None, 0).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let sock = new_tcp_socket(None, false).unwrap();
+        let connect_fut = sock.connect(SocketAddr::from(([127, 0, 0, 1], addr.port())));
+        let (client, server) = tokio::join!(connect_fut, listener.accept());
+        assert!(client.is_ok());
+        assert!(server.is_ok());
+
+        // IPv6 unbound socket creation
+        assert!(new_tcp_socket(None, true).is_ok());
+
+        let udp = bind_udp_socket(None, "127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_ne!(udp.local_addr().unwrap().port(), 0);
+    }
+}

@@ -278,3 +278,197 @@ async fn handle_inbound_upgrade(
             .unwrap(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Mutex;
+
+    use super::*;
+    use crate::error::ShimError;
+    use crate::runtime::workerd::{BoxFuture, ForwardResponse, WorkerRegistration};
+
+    struct RecordingBackend {
+        last_headers: Arc<Mutex<Vec<(String, String)>>>,
+        fail_next: bool,
+        upgrade_sock: Option<PathBuf>,
+    }
+
+    impl WorkerdBackend for RecordingBackend {
+        fn register_worker<'a>(
+            &'a self,
+            _task_id: &'a str,
+            _reg: WorkerRegistration,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn evict_worker<'a>(&'a self, _task_id: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn health<'a>(&'a self) -> BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn dispatch_http<'a>(
+            &'a self,
+            _task_id: &'a str,
+            req: ForwardRequest,
+        ) -> BoxFuture<'a, Result<ForwardResponse>> {
+            let headers = req.headers;
+            let fail = self.fail_next;
+            let store = Arc::clone(&self.last_headers);
+            Box::pin(async move {
+                *store.lock().await = headers;
+                if fail {
+                    return Err(ShimError::Backend("upstream boom".to_string()));
+                }
+                Ok(ForwardResponse {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_string(), "text/plain".to_string()),
+                        ("connection".to_string(), "keep-alive".to_string()),
+                    ],
+                    body: Body::from("ok"),
+                })
+            })
+        }
+
+        fn upgrade_socket_path(&self) -> Option<PathBuf> {
+            self.upgrade_sock.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_strips_hop_by_hop_and_spoofed_task_id_and_injects_forwarded_headers() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(RecordingBackend {
+            last_headers: Arc::clone(&recorded),
+            fail_next: false,
+            upgrade_sock: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, shutdown_tx) = spawn_task_proxy("pod-1".to_string(), listener, backend)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/hello?a=1"))
+            .header("host", "app.example.test")
+            .header("x-workerd-task-id", "spoofed-pod")
+            .header("connection", "x-custom-hop")
+            .header("x-custom-hop", "should-be-stripped")
+            .header("x-keep-me", "yes")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+
+        let hdrs = recorded.lock().await;
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "host" && v == "app.example.test")
+        );
+        assert!(hdrs.iter().any(|(k, v)| k == "x-keep-me" && v == "yes"));
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "x-forwarded-for" && v == "127.0.0.1")
+        );
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "x-forwarded-proto" && v == "http")
+        );
+        assert!(!hdrs.iter().any(|(k, _)| k == "x-workerd-task-id"));
+        assert!(!hdrs.iter().any(|(k, _)| k == "x-custom-hop"));
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn proxy_returns_502_on_backend_error() {
+        let backend = Arc::new(RecordingBackend {
+            last_headers: Arc::new(Mutex::new(Vec::new())),
+            fail_next: true,
+            upgrade_sock: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, shutdown_tx) = spawn_task_proxy("pod-err".to_string(), listener, backend)
+            .await
+            .unwrap();
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 502);
+        let _ = shutdown_tx.send(());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_bridges_inbound_websocket_upgrade_over_uds() {
+        let sock_path =
+            std::env::temp_dir().join(format!("workerd-proxy-ws-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let uds = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        // Mock workerd UDS server accepting HTTP 101 Upgrade and echoing bytes
+        tokio::spawn(async move {
+            let (mut conn, _) = uds.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = conn.read(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(
+                req_str
+                    .to_ascii_lowercase()
+                    .contains("x-workerd-task-id: pod-ws")
+            );
+            conn.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut msg = [0u8; 64];
+            let m = conn.read(&mut msg).await.unwrap();
+            conn.write_all(b"echo:").await.unwrap();
+            conn.write_all(&msg[..m]).await.unwrap();
+        });
+
+        let backend = Arc::new(RecordingBackend {
+            last_headers: Arc::new(Mutex::new(Vec::new())),
+            fail_next: false,
+            upgrade_sock: Some(sock_path.clone()),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, shutdown_tx) = spawn_task_proxy("pod-ws".to_string(), listener, backend)
+            .await
+            .unwrap();
+
+        // Raw HTTP/1.1 Upgrade client
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut buf = vec![0u8; 1024];
+        let n = client.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 101"));
+
+        client.write_all(b"ping").await.unwrap();
+        let m = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..m], b"echo:ping");
+
+        let _ = shutdown_tx.send(());
+        let _ = std::fs::remove_file(&sock_path);
+    }
+}

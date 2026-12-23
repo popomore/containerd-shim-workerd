@@ -607,3 +607,157 @@ impl WorkerdBackend for InMemoryMockBackend {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{any, get};
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workerd_process_backend_control_and_data_plane_over_uds() {
+        let dir = std::env::temp_dir().join(format!("workerd-backend-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(defaults::ASSETS_DIR_NAME)).unwrap();
+        let sock_path = dir.join(defaults::WORKERD_SOCKET_NAME);
+        let uds = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let app = Router::new()
+            .route(protocol::PATH_HEALTH, get(|| async { StatusCode::OK }))
+            .route(
+                "/_shim/workers/{id}",
+                any(|req: Request| async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer tok-123" {
+                        return StatusCode::UNAUTHORIZED;
+                    }
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [("location", "https://example.com/login")],
+                        "",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/echo",
+                get(|req: Request| async move {
+                    let host = req
+                        .headers()
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let tid = req
+                        .headers()
+                        .get(protocol::HEADER_TASK_ID)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    format!("{tid}@{host}")
+                }),
+            );
+
+        tokio::spawn(async move {
+            let _ = axum::serve(uds, app).await;
+        });
+
+        let backend = WorkerdProcessBackend::new(WorkerdProcessConfig {
+            workerd_bin: PathBuf::from("workerd"),
+            config_capnp: dir.join("config.capnp"),
+            socket_path: sock_path.clone(),
+            control_token: "tok-123".to_string(),
+            isolate_memory_mb: 128,
+            logs: LogRouter::new(),
+            runtime_dir: dir.clone(),
+            cleanup_runtime_dir_on_drop: true,
+        });
+
+        assert!(!backend.is_process_alive().await);
+        assert_eq!(
+            backend.upgrade_socket_path().as_deref(),
+            Some(sock_path.as_path())
+        );
+        assert!(backend.health().await.unwrap());
+
+        let reg = WorkerRegistration {
+            generation: 1,
+            main_module: "index.js".to_string(),
+            compatibility_date: defaults::COMPATIBILITY_DATE.to_string(),
+            compatibility_flags: vec![],
+            modules: BTreeMap::new(),
+            wasm_modules: BTreeMap::new(),
+            wasm_count: 0,
+            env: BTreeMap::new(),
+            assets_binding: None,
+            r2_buckets: vec![],
+        };
+        backend.register_worker("pod-a", reg).await.unwrap();
+
+        // Data-plane preserves Host and sets x-workerd-task-id
+        let resp = backend
+            .dispatch_http(
+                "pod-a",
+                ForwardRequest {
+                    method: "GET".to_string(),
+                    path_and_query: "/echo".to_string(),
+                    headers: vec![("host".to_string(), "studio.home.test".to_string())],
+                    body: Body::empty(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let bytes = http_body_util::BodyExt::collect(resp.body)
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&bytes[..], b"pod-a@studio.home.test");
+
+        // Data-plane MUST NOT auto-follow 302 redirects
+        let redir = backend
+            .dispatch_http(
+                "pod-a",
+                ForwardRequest {
+                    method: "GET".to_string(),
+                    path_and_query: "/redirect".to_string(),
+                    headers: vec![],
+                    body: Body::empty(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(redir.status, 302);
+        assert!(
+            redir
+                .headers
+                .iter()
+                .any(|(k, v)| k == "location" && v == "https://example.com/login")
+        );
+
+        // Asset symlink link & unlink
+        let fake_assets = dir.join("fake-assets");
+        fs::create_dir_all(&fake_assets).unwrap();
+        backend.link_assets("pod-a", &fake_assets).unwrap();
+        assert!(dir.join(defaults::ASSETS_DIR_NAME).join("pod-a").exists());
+        backend.unlink_assets("pod-a");
+        assert!(!dir.join(defaults::ASSETS_DIR_NAME).join("pod-a").exists());
+
+        backend.evict_worker("pod-a").await.unwrap();
+    }
+}
