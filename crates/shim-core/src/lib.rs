@@ -435,16 +435,12 @@ mod tests {
         assert_eq!(token.len(), 64);
 
         let dir = std::env::temp_dir().join(format!("workerd-shim-test-{}", std::process::id()));
-        let cfg_path = crate::workerd::WorkerdProcessBackend::prepare_embedded_config(
-            &dir,
-            "127.0.0.1:19999",
-            &token,
-        )
-        .unwrap();
+        let cfg_path = crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir)
+            .unwrap();
 
         let capnp = std::fs::read_to_string(&cfg_path).unwrap();
-        assert!(capnp.contains("127.0.0.1:19999"));
-        assert!(capnp.contains(&token));
+        assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
+        assert!(!capnp.contains(&token), "control token must not be written to disk");
         assert!(dir.join("dispatcher.js").is_file());
 
         {

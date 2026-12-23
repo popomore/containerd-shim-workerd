@@ -147,15 +147,11 @@ mod imp {
                             .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
                     );
                     let proc_dir = base_dir.join(format!("pid-{}", std::process::id()));
-                    let cfg = WorkerdProcessBackend::prepare_embedded_config(
-                        &proc_dir,
-                        &listen_addr,
-                        &token,
-                    )
-                    .unwrap_or_else(|e| {
-                        error!("failed to prepare embedded workerd config: {e}");
-                        proc_dir.join("config.capnp")
-                    });
+                    let cfg = WorkerdProcessBackend::prepare_embedded_config(&proc_dir)
+                        .unwrap_or_else(|e| {
+                            error!("failed to prepare embedded workerd config: {e}");
+                            proc_dir.join("config.capnp")
+                        });
                     (cfg, Some(proc_dir))
                 }
             };

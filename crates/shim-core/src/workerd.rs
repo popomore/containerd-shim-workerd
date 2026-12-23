@@ -96,7 +96,8 @@ pub trait WorkerdBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<ForwardResponse>>;
 }
 
-/// Embedded Host Dispatcher Worker script compiled directly into the shim binary.
+/// Embedded static `config.capnp` and Host Dispatcher script compiled into the shim binary.
+const EMBEDDED_CONFIG_CAPNP: &str = include_str!("config.capnp");
 const EMBEDDED_DISPATCHER_JS: &str = include_str!("dispatcher.js");
 
 /// Generates a 256-bit random hex bearer token for the local Shim ↔ workerd control plane.
@@ -115,6 +116,7 @@ pub fn generate_random_token() -> Result<String> {
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
 /// and talks to the embedded Host Dispatcher over local HTTP.
 pub struct WorkerdProcessBackend {
+    listen_addr: String,
     base_url: String,
     control_token: String,
     client: reqwest::Client,
@@ -134,56 +136,18 @@ impl Drop for WorkerdProcessBackend {
 }
 
 impl WorkerdProcessBackend {
-    /// Materializes the embedded `dispatcher.js` and a dynamically generated `config.capnp`
-    /// into `runtime_dir` (mode `0700` on Unix) bound to `listen_addr` with `control_token`.
-    pub fn prepare_embedded_config(
-        runtime_dir: &Path,
-        listen_addr: &str,
-        control_token: &str,
-    ) -> Result<PathBuf> {
+    /// Materializes the static embedded `config.capnp` and `dispatcher.js` into
+    /// `runtime_dir` (mode `0700` on Unix). No secrets are written to disk:
+    /// `SHIM_CONTROL_TOKEN` is passed via process environment and the socket
+    /// address via `--socket-addr http=<addr>`.
+    pub fn prepare_embedded_config(runtime_dir: &Path) -> Result<PathBuf> {
         fs::create_dir_all(runtime_dir)?;
         #[cfg(unix)]
         fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
 
-        let dispatcher_path = runtime_dir.join("dispatcher.js");
-        fs::write(&dispatcher_path, EMBEDDED_DISPATCHER_JS)?;
-
-        let escaped_addr = listen_addr.replace('"', "");
-        let escaped_token = control_token.replace('"', "");
-        let capnp = format!(
-            r#"using Workerd = import "/workerd/workerd.capnp";
-
-const config :Workerd.Config = (
-  services = [
-    (name = "dispatcher", worker = .dispatcherWorker)
-  ],
-  sockets = [
-    (
-      name = "http",
-      address = "{escaped_addr}",
-      http = (),
-      service = "dispatcher"
-    )
-  ]
-);
-
-const dispatcherWorker :Workerd.Worker = (
-  modules = [
-    (name = "dispatcher.js", esModule = embed "dispatcher.js")
-  ],
-  compatibilityDate = "2026-01-01",
-  bindings = [
-    (name = "LOADER", workerLoader = ()),
-    (name = "SHIM_CONTROL_TOKEN", text = "{escaped_token}")
-  ]
-);
-"#
-        );
-
+        fs::write(runtime_dir.join("dispatcher.js"), EMBEDDED_DISPATCHER_JS)?;
         let config_path = runtime_dir.join("config.capnp");
-        fs::write(&config_path, capnp)?;
-        #[cfg(unix)]
-        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&config_path, EMBEDDED_CONFIG_CAPNP)?;
 
         Ok(config_path)
     }
@@ -215,6 +179,7 @@ const dispatcherWorker :Workerd.Worker = (
     ) -> Self {
         Self {
             base_url: format!("http://{listen_addr}"),
+            listen_addr,
             control_token,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -232,7 +197,10 @@ const dispatcherWorker :Workerd.Worker = (
         let mut cmd = Command::new(&self.workerd_bin);
         cmd.arg("serve")
             .arg("--experimental")
+            .arg("--socket-addr")
+            .arg(format!("http={}", self.listen_addr))
             .arg(&self.config_capnp)
+            .env("SHIM_CONTROL_TOKEN", &self.control_token)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
