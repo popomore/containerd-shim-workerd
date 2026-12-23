@@ -5,7 +5,6 @@ pub mod proxy;
 pub mod task;
 pub mod workerd;
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -267,10 +266,6 @@ impl SharedShimEngine {
             .get(id)
             .map(|r| r.spec.clone())
             .ok_or_else(|| ShimError::TaskNotFound(id.to_string()))
-    }
-
-    pub async fn listen_addr(&self, id: &str) -> Result<Option<SocketAddr>> {
-        Ok(self.tasks.get_snapshot(id).await?.listen_addr)
     }
 
     /// Handles a detected `workerd` process crash according to `EngineConfig::crash_policy`.

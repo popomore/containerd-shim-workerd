@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -13,7 +15,9 @@ use tracing::{error, info, warn};
 
 use crate::bundle::WorkerBundleSpec;
 use crate::error::{Result, ShimError};
-use crate::logs::{LogEntry, LogRouter};
+#[cfg(test)]
+use crate::logs::LogEntry;
+use crate::logs::LogRouter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -331,14 +335,16 @@ impl WorkerdBackend for WorkerdProcessBackend {
     }
 }
 
-/// In-memory mock backend for deterministic unit/E2E testing and local development
-/// when the `workerd` binary is not installed.
+/// In-memory mock backend for deterministic unit/E2E testing when the `workerd`
+/// binary is not available.
+#[cfg(test)]
 #[derive(Clone)]
 pub struct InMemoryMockBackend {
     workers: Arc<RwLock<HashMap<String, WorkerRegistration>>>,
     logs: LogRouter,
 }
 
+#[cfg(test)]
 impl InMemoryMockBackend {
     pub fn new(logs: LogRouter) -> Self {
         Self {
@@ -357,6 +363,7 @@ impl InMemoryMockBackend {
     }
 }
 
+#[cfg(test)]
 impl WorkerdBackend for InMemoryMockBackend {
     fn register_worker<'a>(
         &'a self,
