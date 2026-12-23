@@ -1,11 +1,7 @@
-pub mod bundle;
 pub mod error;
-pub mod logs;
-pub mod netns;
-pub mod outbound;
-pub mod proxy;
-pub mod task;
-pub mod workerd;
+pub mod net;
+pub mod oci;
+pub mod runtime;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,13 +10,13 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::bundle::{TaskBundleMeta, load_oci_bundle};
 use crate::error::{Result, ShimError};
-use crate::logs::{LogEntry, LogRouter};
-use crate::outbound::OutboundPoolRegistry;
-use crate::proxy::spawn_task_proxy;
-use crate::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
-use crate::workerd::{CrashPolicy, WorkerRegistration, WorkerdBackend};
+use crate::net::outbound::OutboundPoolRegistry;
+use crate::net::proxy::spawn_task_proxy;
+use crate::oci::bundle::{TaskBundleMeta, load_oci_bundle};
+use crate::oci::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
+use crate::runtime::logs::{LogEntry, LogRouter};
+use crate::runtime::workerd::{CrashPolicy, WorkerRegistration, WorkerdBackend};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -356,7 +352,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::workerd::InMemoryMockBackend;
+    use crate::runtime::workerd::InMemoryMockBackend;
 
     fn sample_bundle_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-js")
@@ -472,15 +468,17 @@ mod tests {
 
     #[test]
     fn embedded_workerd_config_generates_runtime_files_and_cleans_on_drop() {
-        let token = crate::workerd::generate_random_token().unwrap();
+        let token = crate::runtime::workerd::generate_random_token().unwrap();
         assert_eq!(token.len(), 64);
 
         let dir = std::env::temp_dir().join(format!("workerd-shim-test-{}", std::process::id()));
         let r2_dir =
             std::env::temp_dir().join(format!("workerd-shim-r2-test-{}", std::process::id()));
-        let cfg_path =
-            crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir, Some(&r2_dir))
-                .unwrap();
+        let cfg_path = crate::runtime::workerd::WorkerdProcessBackend::prepare_embedded_config(
+            &dir,
+            Some(&r2_dir),
+        )
+        .unwrap();
 
         let capnp = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
@@ -496,8 +494,8 @@ mod tests {
         assert!(r2_dir.join("r2").is_dir());
 
         {
-            let _backend =
-                crate::workerd::WorkerdProcessBackend::new(crate::workerd::WorkerdProcessConfig {
+            let _backend = crate::runtime::workerd::WorkerdProcessBackend::new(
+                crate::runtime::workerd::WorkerdProcessConfig {
                     workerd_bin: PathBuf::from("workerd"),
                     config_capnp: cfg_path,
                     socket_path: dir.join("workerd.sock"),
@@ -506,7 +504,8 @@ mod tests {
                     logs: LogRouter::new(),
                     runtime_dir: dir.clone(),
                     cleanup_runtime_dir_on_drop: true,
-                });
+                },
+            );
         }
         assert!(
             !dir.exists(),
@@ -536,11 +535,12 @@ mod tests {
         )
         .unwrap();
 
-        let resolver = crate::outbound::build_pod_resolver(&crate::task::TaskNetworkContext {
-            netns_path: None,
-            resolv_conf_path: Some(resolv_path),
-            hosts_path: Some(hosts_path),
-        });
+        let resolver =
+            crate::net::outbound::build_pod_resolver(&crate::oci::task::TaskNetworkContext {
+                netns_path: None,
+                resolv_conf_path: Some(resolv_path),
+                hosts_path: Some(hosts_path),
+            });
         let lookup = resolver.lookup_ip("my-pod.").await.unwrap();
         let ips: Vec<std::net::IpAddr> = lookup.iter().collect();
         assert_eq!(
@@ -568,7 +568,7 @@ mod tests {
             "assets": { "directory": "assets", "binding": "ASSETS" },
             "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "studio-blobs" }],
         }"#;
-        let parsed = crate::bundle::parse_and_validate_wrangler_json(
+        let parsed = crate::oci::bundle::parse_and_validate_wrangler_json(
             valid_jsonc,
             Path::new("wrangler.jsonc"),
         )
@@ -587,9 +587,11 @@ mod tests {
             "compatibility_date": "2026/10/29",
             "assets": { "binding": "ASSETS" }
         }"#;
-        let err =
-            crate::bundle::parse_and_validate_wrangler_json(invalid, Path::new("wrangler.json"))
-                .unwrap_err();
+        let err = crate::oci::bundle::parse_and_validate_wrangler_json(
+            invalid,
+            Path::new("wrangler.json"),
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ShimError::InvalidBundle { ref reason, .. } if reason.contains("schema validation failed"))
         );

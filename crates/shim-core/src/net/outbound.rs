@@ -53,7 +53,7 @@ use tracing::{debug, warn};
 
 #[cfg(unix)]
 use crate::error::Result;
-use crate::task::{TaskNetworkContext, TaskStore};
+use crate::oci::task::{TaskNetworkContext, TaskStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -118,7 +118,8 @@ impl RuntimeProvider for PodNetnsRuntimeProvider {
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
         let netns = self.netns_path.clone();
         Box::pin(async move {
-            let socket = crate::netns::new_tcp_socket(netns.as_deref(), server_addr.is_ipv6())?;
+            let socket =
+                crate::net::netns::new_tcp_socket(netns.as_deref(), server_addr.is_ipv6())?;
             if let Some(bind_addr) = bind_addr {
                 socket.bind(bind_addr)?;
             }
@@ -140,7 +141,7 @@ impl RuntimeProvider for PodNetnsRuntimeProvider {
         local_addr: SocketAddr,
         _server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
-        let res = crate::netns::bind_udp_socket(self.netns_path.as_deref(), local_addr);
+        let res = crate::net::netns::bind_udp_socket(self.netns_path.as_deref(), local_addr);
         Box::pin(std::future::ready(res))
     }
 }
@@ -300,7 +301,8 @@ impl PodNetnsConnector {
         let mut last_err = None;
         for addr in addrs {
             let sock =
-                match crate::netns::new_tcp_socket(self.netns_path.as_deref(), addr.is_ipv6()) {
+                match crate::net::netns::new_tcp_socket(self.netns_path.as_deref(), addr.is_ipv6())
+                {
                     Ok(s) => s,
                     Err(e) => {
                         last_err = Some(e);
@@ -489,7 +491,7 @@ async fn bundle_handler(
         return text_response(StatusCode::NOT_FOUND, "task bundle not found");
     };
 
-    match crate::bundle::load_oci_bundle(&bundle_path) {
+    match crate::oci::bundle::load_oci_bundle(&bundle_path) {
         Ok(spec) => {
             let payload = serde_json::json!({
                 "modules": spec.modules,

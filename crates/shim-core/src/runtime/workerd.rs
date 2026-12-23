@@ -19,11 +19,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-use crate::bundle::{R2BucketBinding, WorkerBundleSpec};
 use crate::error::{Result, ShimError};
+use crate::oci::bundle::{R2BucketBinding, WorkerBundleSpec};
 #[cfg(test)]
-use crate::logs::LogEntry;
-use crate::logs::LogRouter;
+use crate::runtime::logs::LogEntry;
+use crate::runtime::logs::LogRouter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ShimError};
 
-const WRANGLER_SCHEMA_JSON: &str = include_str!("../../../schemas/wrangler.schema.json");
+const WRANGLER_SCHEMA_JSON: &str = include_str!("../../../../schemas/wrangler.schema.json");
 const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
 fn wrangler_validator() -> &'static jsonschema::Validator {

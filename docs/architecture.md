@@ -55,7 +55,7 @@ flowchart TB
    - **Outbound**: `workerd`'s `globalOutbound` routes Isolate egress over `unix:outbound.sock` to per-Pod `hickory-resolver` instances (parsing OCI `/etc/resolv.conf` + `/etc/hosts`) and per-Pod `hyper-util` HTTP/1.1 Keep-Alive & ALPN HTTP/2 connection pools dialing inside the Pod's CNI NetNS.
 
 3. **Unmodified `workerd` + Lazy On-Demand Loader & Persistent R2**:
-   - The shim embeds its internal Host Dispatcher (`crates/shim-core/src/dispatcher.js`) and `config.capnp`, materializing runtime sockets under `/run/containerd-shim-workerd/pid-<pid>/` (mode `0700`) with a per-boot 256-bit Bearer token passed via environment variable (never written to disk).
+   - The shim embeds its internal Host Dispatcher (`crates/shim-core/src/runtime/dispatcher.js`) and `config.capnp`, materializing runtime sockets under `/run/containerd-shim-workerd/pid-<pid>/` (mode `0700`) with a per-boot 256-bit Bearer token passed via environment variable (never written to disk).
    - JS/Wasm modules are loaded **lazily on first request** (or after V8 Isolate LRU eviction) via `env.LOADER.get(key, async () => ...)` from the mounted OCI `rootfs`, so neither Rust nor the Dispatcher V8 Heap retains duplicate source strings.
    - Static assets use `workerd`'s native `AssetsService`, and `r2_buckets` use `workerd`'s native `ClusterBucket` (`/workerd/r2.js`) backed by persistent `/var/lib/containerd-shim-workerd` (`WORKERD_R2_DIR`) and scoped by `<k8s_namespace>/<bucket_name>` across Pod restarts and rollouts.
 

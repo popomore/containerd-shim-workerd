@@ -25,11 +25,11 @@ mod imp {
     use containerd_shim::protos::types::task::Status;
     use containerd_shim::publisher::RemotePublisher;
     use containerd_shim::{Config, Flags, StartOpts, TtrpcResult};
-    use shim_core::bundle::inspect_oci_container_kind;
     use shim_core::error::ShimError;
-    use shim_core::logs::LogRouter;
-    use shim_core::task::TaskStatus;
-    use shim_core::workerd::{CrashPolicy, WorkerdProcessBackend, WorkerdProcessConfig};
+    use shim_core::oci::bundle::inspect_oci_container_kind;
+    use shim_core::oci::task::TaskStatus;
+    use shim_core::runtime::logs::LogRouter;
+    use shim_core::runtime::workerd::{CrashPolicy, WorkerdProcessBackend, WorkerdProcessConfig};
     use shim_core::{EngineConfig, SharedShimEngine};
     use tokio::sync::{RwLock, watch};
     use tracing::{error, info, warn};
@@ -136,7 +136,7 @@ mod imp {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(4096);
             let token = std::env::var("WORKERD_TOKEN").unwrap_or_else(|_| {
-                shim_core::workerd::generate_random_token().unwrap_or_else(|e| {
+                shim_core::runtime::workerd::generate_random_token().unwrap_or_else(|e| {
                     error!("failed to generate random control token: {e}");
                     std::process::id().to_string()
                 })
@@ -196,7 +196,7 @@ mod imp {
                 logs,
             );
 
-            if let Err(e) = shim_core::outbound::spawn_outbound_proxy(
+            if let Err(e) = shim_core::net::outbound::spawn_outbound_proxy(
                 outbound_socket_path,
                 engine.task_store(),
                 engine.outbound_pools(),
@@ -466,7 +466,7 @@ mod imp {
                     .await;
                 let listener = match effective_netns.as_deref() {
                     Some(netns) if !netns.is_empty() => Some(
-                        shim_core::netns::bind_tcp_listener(
+                        shim_core::net::netns::bind_tcp_listener(
                             Some(Path::new(netns)),
                             meta.container_port,
                         )

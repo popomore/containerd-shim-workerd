@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use tracing::debug;
 
 use crate::error::Result;
-use crate::workerd::{ForwardRequest, WorkerdBackend};
+use crate::runtime::workerd::{ForwardRequest, WorkerdBackend};
 
 #[derive(Clone)]
 struct ProxyState {

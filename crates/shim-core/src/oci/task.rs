@@ -6,8 +6,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast, watch};
 
-use crate::bundle::TaskBundleMeta;
 use crate::error::{Result, ShimError};
+use crate::oci::bundle::TaskBundleMeta;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
