@@ -12,8 +12,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::error::{Result, ShimError};
+use crate::net::inbound::spawn_task_proxy;
 use crate::net::outbound::OutboundPoolRegistry;
-use crate::net::proxy::spawn_task_proxy;
 use crate::oci::bundle::{TaskBundleMeta, load_oci_bundle};
 use crate::oci::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
 use crate::runtime::logs::{LogEntry, LogRouter};
