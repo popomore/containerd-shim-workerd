@@ -43,6 +43,7 @@ pub struct WorkerRegistration {
     pub wasm_modules: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub allow_outbound: bool,
+    pub has_assets: bool,
 }
 
 impl WorkerRegistration {
@@ -56,6 +57,7 @@ impl WorkerRegistration {
             wasm_modules: spec.wasm_modules.clone(),
             env: spec.env.clone(),
             allow_outbound: spec.allow_outbound,
+            has_assets: spec.assets_root.is_some(),
         }
     }
 }
@@ -125,6 +127,7 @@ pub struct WorkerdProcessBackend {
     listen_addr: String,
     base_url: String,
     control_token: String,
+    internal_service_addr: String,
     client: reqwest::Client,
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
@@ -172,6 +175,7 @@ impl WorkerdProcessBackend {
             control_token,
             logs,
             None,
+            String::new(),
         )
     }
 
@@ -182,11 +186,13 @@ impl WorkerdProcessBackend {
         control_token: String,
         logs: LogRouter,
         owned_runtime_dir: Option<PathBuf>,
+        internal_service_addr: String,
     ) -> Self {
         Self {
             base_url: format!("http://{listen_addr}"),
             listen_addr,
             control_token,
+            internal_service_addr,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -207,6 +213,7 @@ impl WorkerdProcessBackend {
             .arg(format!("http={}", self.listen_addr))
             .arg(&self.config_capnp)
             .env("SHIM_CONTROL_TOKEN", &self.control_token)
+            .env("SHIM_INTERNAL_ADDR", &self.internal_service_addr)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);

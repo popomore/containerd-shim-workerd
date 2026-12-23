@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod bundle;
 pub mod error;
 pub mod logs;
@@ -12,6 +13,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::assets::AssetRouter;
 use crate::bundle::load_oci_bundle;
 use crate::error::{Result, ShimError};
 use crate::logs::{LogEntry, LogRouter};
@@ -45,6 +47,7 @@ pub struct SharedShimEngine {
     config: EngineConfig,
     tasks: TaskStore,
     logs: LogRouter,
+    assets: AssetRouter,
     backend: Arc<dyn WorkerdBackend>,
 }
 
@@ -54,10 +57,20 @@ impl SharedShimEngine {
         backend: Arc<dyn WorkerdBackend>,
         logs: LogRouter,
     ) -> Self {
+        Self::with_assets(config, backend, logs, AssetRouter::new())
+    }
+
+    pub fn with_assets(
+        config: EngineConfig,
+        backend: Arc<dyn WorkerdBackend>,
+        logs: LogRouter,
+        assets: AssetRouter,
+    ) -> Self {
         Self {
             config,
             tasks: TaskStore::new(),
             logs,
+            assets,
             backend,
         }
     }
@@ -125,6 +138,9 @@ impl SharedShimEngine {
         };
 
         let reg = WorkerRegistration::from_spec(&spec, generation);
+        if let Some(assets_root) = &spec.assets_root {
+            self.assets.register(id.to_string(), assets_root.clone()).await;
+        }
         self.backend.register_worker(id, reg).await?;
 
         let listener = match listener {
@@ -235,6 +251,7 @@ impl SharedShimEngine {
             rec.snapshot()
         };
 
+        self.assets.remove(id).await;
         self.logs.remove_task(id).await;
         self.tasks.emit(TaskEvent::Deleted { id: id.to_string() });
         Ok(snap)
@@ -451,8 +468,70 @@ mod tests {
                 token,
                 LogRouter::new(),
                 Some(dir.clone()),
+                String::new(),
             );
         }
         assert!(!dir.exists(), "owned runtime dir should be cleaned up on drop");
+    }
+
+    #[tokio::test]
+    async fn custom_app_dir_and_static_assets_server() {
+        let dir = std::env::temp_dir().join(format!("workerd-assets-test-{}", std::process::id()));
+        let dist = dir.join("rootfs/opt/workerd-artifact/apps/worker/dist");
+        let assets_dir = dist.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "root": { "path": "rootfs" },
+                "annotations": {
+                    "workerd.shim/app-dir": "/opt/workerd-artifact/apps/worker/dist",
+                    "workerd.shim/main-module": "worker.mjs",
+                    "workerd.shim/assets-dir": "/opt/workerd-artifact/apps/worker/dist/assets",
+                    "workerd.shim/compatibility-date": "2026-10-29",
+                    "workerd.shim/compatibility-flags": "fetch_redirect_error",
+                    "workerd.shim/allow-outbound": "true"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dist.join("worker.mjs"), "export default { fetch() { return new Response('ok'); } };").unwrap();
+        std::fs::write(assets_dir.join("index.html"), "<h1>Studio</h1>").unwrap();
+
+        let spec = crate::bundle::load_oci_bundle(&dir).unwrap();
+        assert_eq!(spec.main_module, "worker.mjs");
+        assert_eq!(spec.compatibility_date, "2026-10-29");
+        assert_eq!(spec.compatibility_flags, vec!["fetch_redirect_error"]);
+        assert!(spec.allow_outbound);
+        assert!(spec.assets_root.is_some());
+        assert!(!spec.modules.contains_key("assets/index.html"));
+
+        let router = AssetRouter::new();
+        router
+            .register("studio-1".to_string(), spec.assets_root.unwrap())
+            .await;
+        let addr = crate::assets::spawn_internal_service("secret-tok".to_string(), router)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let unauth = client
+            .get(format!("http://{addr}/_internal/assets/studio-1/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        let ok = client
+            .get(format!("http://{addr}/_internal/assets/studio-1/"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.text().await.unwrap(), "<h1>Studio</h1>");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

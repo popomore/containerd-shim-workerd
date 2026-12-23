@@ -162,6 +162,20 @@ mod imp {
             };
 
             let logs = LogRouter::new();
+            let assets = shim_core::assets::AssetRouter::new();
+            let internal_addr = match shim_core::assets::spawn_internal_service(
+                token.clone(),
+                assets.clone(),
+            )
+            .await
+            {
+                Ok(addr) => addr.to_string(),
+                Err(e) => {
+                    error!("failed to start internal asset service: {e}");
+                    String::new()
+                }
+            };
+
             let backend = Arc::new(WorkerdProcessBackend::with_owned_runtime_dir(
                 PathBuf::from(workerd_bin),
                 config_capnp,
@@ -169,19 +183,21 @@ mod imp {
                 token,
                 logs.clone(),
                 owned_runtime_dir,
+                internal_addr,
             ));
 
             if let Err(e) = backend.start().await {
                 error!("failed to start supervised workerd process: {e}");
             }
 
-            let engine = SharedShimEngine::new(
+            let engine = SharedShimEngine::with_assets(
                 EngineConfig {
                     pool_memory_budget_mb: 2048,
                     crash_policy: CrashPolicy::Resync,
                 },
                 backend.clone(),
                 logs,
+                assets,
             );
 
             // Spawn crash detection & automatic Resync supervisor

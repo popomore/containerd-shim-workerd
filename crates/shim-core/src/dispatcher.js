@@ -2,6 +2,8 @@
 // Uses `env.LOADER` (Dynamic Worker Loader) to manage multiple Pod Workers
 // inside a shared V8 Isolate pool without modifying workerd source code.
 
+import { WorkerEntrypoint } from "cloudflare:workers";
+
 /** @type {Map<string, any>} */
 const registry = new Map();
 
@@ -28,7 +30,8 @@ function checkControlAuth(request, env) {
 function buildModules(spec) {
   const modules = {};
   for (const [name, source] of Object.entries(spec.modules || {})) {
-    modules[name] = source;
+    // Explicit `{ js: source }` supports both `.js` and `.mjs` entrypoints (e.g. `worker.mjs`)
+    modules[name] = { js: source };
   }
   // Decode base64-encoded Wasm modules if present
   for (const [name, b64] of Object.entries(spec.wasmModules || {})) {
@@ -40,6 +43,29 @@ function buildModules(spec) {
     modules[name] = { wasm: bytes };
   }
   return modules;
+}
+
+/**
+ * Loopback WorkerEntrypoint injected as `env.ASSETS` into dynamic workers
+ * that declare `workerd.shim/assets-dir`. Proxies static asset fetches to the
+ * shim's internal loopback asset server.
+ */
+export class AssetProxy extends WorkerEntrypoint {
+  async fetch(request) {
+    const taskId = this.ctx.props?.taskId;
+    const internalAddr = this.env.SHIM_INTERNAL_ADDR;
+    if (!taskId || !internalAddr) {
+      return new Response("assets service unavailable", { status: 503 });
+    }
+    const url = new URL(request.url);
+    const targetUrl = `http://${internalAddr}/_internal/assets/${encodeURIComponent(taskId)}${url.pathname}`;
+    return this.env.SHIM_INTERNAL.fetch(targetUrl, {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers: {
+        authorization: `Bearer ${this.env.SHIM_CONTROL_TOKEN || ""}`,
+      },
+    });
+  }
 }
 
 export default {
@@ -92,15 +118,21 @@ export default {
     }
 
     const cacheKey = `${taskId}:g${spec.generation}`;
-    const worker = env.LOADER.get(cacheKey, () => ({
-      compatibilityDate: spec.compatibilityDate || "2026-01-01",
-      compatibilityFlags: spec.compatibilityFlags || [],
-      mainModule: spec.mainModule || "index.js",
-      modules: buildModules(spec),
-      env: spec.env || {},
-      // MVP: block default outbound internet access if policy denies it
-      globalOutbound: spec.allowOutbound === false ? null : undefined,
-    }));
+    const worker = env.LOADER.get(cacheKey, () => {
+      const workerEnv = { ...(spec.env || {}) };
+      if (spec.hasAssets && ctx?.exports?.AssetProxy) {
+        workerEnv.ASSETS = ctx.exports.AssetProxy({ props: { taskId } });
+      }
+      return {
+        compatibilityDate: spec.compatibilityDate || "2026-01-01",
+        compatibilityFlags: spec.compatibilityFlags || [],
+        mainModule: spec.mainModule || "index.js",
+        modules: buildModules(spec),
+        env: workerEnv,
+        // Block default outbound internet access when policy denies it
+        globalOutbound: spec.allowOutbound === false ? null : undefined,
+      };
+    });
 
     try {
       const forwardedHeaders = new Headers(request.headers);

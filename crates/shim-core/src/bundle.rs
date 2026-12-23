@@ -114,6 +114,7 @@ pub struct WorkerBundleSpec {
     pub allow_outbound: bool,
     pub container_port: u16,
     pub netns_path: Option<String>,
+    pub assets_root: Option<PathBuf>,
     pub annotations: BTreeMap<String, String>,
 }
 
@@ -164,29 +165,78 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         .as_ref()
         .map(|r| r.path.as_str())
         .unwrap_or("rootfs");
-    let app_dir = bundle_dir.join(rootfs_rel).join("app");
+    let rootfs_dir = bundle_dir.join(rootfs_rel);
+
+    let app_subpath = oci
+        .annotations
+        .get("workerd.shim/app-dir")
+        .map(|s| s.trim_start_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("app");
+    let app_dir = rootfs_dir.join(app_subpath);
     if !app_dir.is_dir() {
         return Err(ShimError::InvalidBundle {
             path: app_dir.display().to_string(),
-            reason: "missing rootfs/app directory".to_string(),
+            reason: format!("missing rootfs/{app_subpath} directory"),
         });
     }
 
     let manifest_path = app_dir.join("worker.manifest.json");
-    let manifest: WorkerManifest = if manifest_path.exists() {
+    let mut manifest: WorkerManifest = if manifest_path.exists() {
         serde_json::from_str(&fs::read_to_string(&manifest_path)?)?
     } else {
         WorkerManifest::default()
     };
 
+    // Allow Pod annotations to override manifest fields so existing artifact images
+    // (such as `worker.mjs` under `/opt/workerd-artifact/apps/worker/dist`) work without rebuilds.
+    if let Some(main_mod) = oci.annotations.get("workerd.shim/main-module")
+        && !main_mod.is_empty()
+    {
+        manifest.main_module = main_mod.clone();
+    }
+    if let Some(compat_date) = oci.annotations.get("workerd.shim/compatibility-date")
+        && !compat_date.is_empty()
+    {
+        manifest.compatibility_date = compat_date.clone();
+    }
+    if let Some(flags) = oci.annotations.get("workerd.shim/compatibility-flags") {
+        manifest.compatibility_flags = flags
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+    }
+    if let Some(allow_out) = oci.annotations.get("workerd.shim/allow-outbound") {
+        manifest.allow_outbound = allow_out.eq_ignore_ascii_case("true");
+    }
+
+    let assets_root = oci
+        .annotations
+        .get("workerd.shim/assets-dir")
+        .map(|s| s.trim_start_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(|rel| rootfs_dir.join(rel))
+        .filter(|p| p.is_dir());
+
     let mut modules = BTreeMap::new();
     let mut wasm_modules = BTreeMap::new();
-    collect_app_files(&app_dir, &app_dir, &mut modules, &mut wasm_modules)?;
+    collect_app_files(
+        &app_dir,
+        &app_dir,
+        assets_root.as_deref(),
+        &mut modules,
+        &mut wasm_modules,
+    )?;
 
     if !modules.contains_key(&manifest.main_module) {
         return Err(ShimError::InvalidBundle {
             path: app_dir.display().to_string(),
-            reason: format!("mainModule '{}' not found under /app", manifest.main_module),
+            reason: format!(
+                "mainModule '{}' not found under /{}",
+                manifest.main_module, app_subpath
+            ),
         });
     }
 
@@ -234,6 +284,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         allow_outbound: manifest.allow_outbound,
         container_port,
         netns_path,
+        assets_root,
         annotations: oci.annotations,
     })
 }
@@ -241,14 +292,20 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
 fn collect_app_files(
     base: &Path,
     current: &Path,
+    skip_dir: Option<&Path>,
     modules: &mut BTreeMap<String, String>,
     wasm_modules: &mut BTreeMap<String, String>,
 ) -> Result<()> {
+    if let Some(skip) = skip_dir
+        && current == skip
+    {
+        return Ok(());
+    }
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path: PathBuf = entry.path();
         if path.is_dir() {
-            collect_app_files(base, &path, modules, wasm_modules)?;
+            collect_app_files(base, &path, skip_dir, modules, wasm_modules)?;
             continue;
         }
         let rel = path

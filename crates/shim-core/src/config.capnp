@@ -2,7 +2,8 @@ using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (
   services = [
-    (name = "dispatcher", worker = .dispatcherWorker)
+    (name = "dispatcher", worker = .dispatcherWorker),
+    (name = "shimInternal", network = (allow = ["127.0.0.1/32"]))
   ],
   sockets = [
     (
@@ -21,6 +22,8 @@ const dispatcherWorker :Workerd.Worker = (
   compatibilityDate = "2026-01-01",
   bindings = [
     (name = "LOADER", workerLoader = ()),
-    (name = "SHIM_CONTROL_TOKEN", fromEnvironment = "SHIM_CONTROL_TOKEN")
+    (name = "SHIM_INTERNAL", service = "shimInternal"),
+    (name = "SHIM_CONTROL_TOKEN", fromEnvironment = "SHIM_CONTROL_TOKEN"),
+    (name = "SHIM_INTERNAL_ADDR", fromEnvironment = "SHIM_INTERNAL_ADDR")
   ]
 );
