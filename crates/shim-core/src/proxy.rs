@@ -53,6 +53,31 @@ pub async fn spawn_task_proxy(
     Ok((local_addr, shutdown_tx))
 }
 
+fn is_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn connection_header_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
 async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> Response<Body> {
     let method = req.method().to_string();
     let path_and_query = req
@@ -61,13 +86,21 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
+    let extra_hop = connection_header_tokens(req.headers());
     let headers = req
         .headers()
         .iter()
         .filter_map(|(k, v)| {
+            let name = k.as_str();
+            if is_hop_by_hop_header(name)
+                || name.eq_ignore_ascii_case("x-workerd-task-id")
+                || extra_hop.iter().any(|h| h.eq_ignore_ascii_case(name))
+            {
+                return None;
+            }
             v.to_str()
                 .ok()
-                .map(|val| (k.as_str().to_string(), val.to_string()))
+                .map(|val| (name.to_string(), val.to_string()))
         })
         .collect();
 
@@ -78,11 +111,18 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
         body: req.into_body(),
     };
 
-    match state.backend.dispatch_http(&state.task_id, forward_req).await {
+    match state
+        .backend
+        .dispatch_http(&state.task_id, forward_req)
+        .await
+    {
         Ok(resp) => {
             let mut builder = Response::builder()
                 .status(StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY));
             for (k, v) in resp.headers {
+                if is_hop_by_hop_header(&k) {
+                    continue;
+                }
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(&v),

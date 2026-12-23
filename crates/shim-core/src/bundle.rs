@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, ShimError};
 
 const WRANGLER_SCHEMA_JSON: &str = include_str!("../../../schemas/wrangler.schema.json");
+const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
 fn wrangler_validator() -> &'static jsonschema::Validator {
     static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
@@ -33,7 +34,7 @@ pub struct WranglerConfig {
     #[serde(default)]
     pub compatibility_flags: Vec<String>,
     #[serde(default)]
-    pub vars: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub assets: Option<WranglerAssets>,
     #[serde(default)]
@@ -67,7 +68,7 @@ pub struct WorkerBundleSpec {
     pub compatibility_flags: Vec<String>,
     pub modules: BTreeMap<String, String>,
     pub wasm_modules: BTreeMap<String, String>,
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, serde_json::Value>,
     pub memory_limit_mb: u64,
     pub container_port: u16,
     pub netns_path: Option<String>,
@@ -77,9 +78,126 @@ pub struct WorkerBundleSpec {
     pub annotations: BTreeMap<String, String>,
 }
 
-/// Validates and parses a `wrangler.json` document against `schemas/wrangler.schema.json`.
+/// Lightweight per-task metadata retained in Rust memory after initial bundle validation.
+/// Avoids duplicating JS/Wasm source buffers across Rust and `workerd`.
+#[derive(Debug, Clone)]
+pub struct TaskBundleMeta {
+    pub memory_limit_mb: u64,
+    pub container_port: u16,
+    pub netns_path: Option<String>,
+    pub assets_root: Option<PathBuf>,
+    pub annotations: BTreeMap<String, String>,
+}
+
+impl From<&WorkerBundleSpec> for TaskBundleMeta {
+    fn from(spec: &WorkerBundleSpec) -> Self {
+        Self {
+            memory_limit_mb: spec.memory_limit_mb,
+            container_port: spec.container_port,
+            netns_path: spec.netns_path.clone(),
+            assets_root: spec.assets_root.clone(),
+            annotations: spec.annotations.clone(),
+        }
+    }
+}
+
+/// Strips JSONC (`//` line comments, `/* ... */` block comments, and trailing commas)
+/// outside string literals so both `wrangler.json` and `wrangler.jsonc` parse cleanly.
+pub fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut no_comments = Vec::with_capacity(len);
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_str {
+            no_comments.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    // Second pass: remove trailing commas before `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let nlen = no_comments.len();
+    let mut j = 0;
+    in_str = false;
+    escaped = false;
+    while j < nlen {
+        let b = no_comments[j];
+        if in_str {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < nlen && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nlen && (no_comments[k] == b'}' || no_comments[k] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(b);
+        j += 1;
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Validates and parses a `wrangler.json` / `wrangler.jsonc` document against
+/// `schemas/wrangler.schema.json`.
 pub fn parse_and_validate_wrangler_json(raw: &str, path: &Path) -> Result<WranglerConfig> {
-    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let cleaned = strip_jsonc(raw);
+    let value: serde_json::Value = serde_json::from_str(&cleaned)?;
     let errors: Vec<String> = wrangler_validator()
         .iter_errors(&value)
         .map(|e| format!("{} ({})", e, e.instance_path()))
@@ -87,7 +205,10 @@ pub fn parse_and_validate_wrangler_json(raw: &str, path: &Path) -> Result<Wrangl
     if !errors.is_empty() {
         return Err(ShimError::InvalidBundle {
             path: path.display().to_string(),
-            reason: format!("wrangler.json schema validation failed: {}", errors.join("; ")),
+            reason: format!(
+                "wrangler.json schema validation failed: {}",
+                errors.join("; ")
+            ),
         });
     }
     Ok(serde_json::from_value(value)?)
@@ -136,7 +257,12 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
     let cwd_rel = spec
         .process()
         .as_ref()
-        .map(|p| p.cwd().to_string_lossy().trim_start_matches('/').to_string())
+        .map(|p| {
+            p.cwd()
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "app".to_string());
     let app_dir = rootfs_dir.join(&cwd_rel);
@@ -147,11 +273,21 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         });
     }
 
-    // Load and JSON-Schema-validate `wrangler.json` when present.
-    let wrangler_path = app_dir.join("wrangler.json");
-    let wrangler = if wrangler_path.is_file() {
-        let raw = fs::read_to_string(&wrangler_path)?;
-        parse_and_validate_wrangler_json(&raw, &wrangler_path)?
+    // Load and JSON-Schema-validate `wrangler.json` or `wrangler.jsonc` when present.
+    let wrangler_path = {
+        let json = app_dir.join("wrangler.json");
+        let jsonc = app_dir.join("wrangler.jsonc");
+        if json.is_file() {
+            Some(json)
+        } else if jsonc.is_file() {
+            Some(jsonc)
+        } else {
+            None
+        }
+    };
+    let wrangler = if let Some(path) = wrangler_path {
+        let raw = fs::read_to_string(&path)?;
+        parse_and_validate_wrangler_json(&raw, &path)?
     } else {
         WranglerConfig::default()
     };
@@ -172,10 +308,12 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
 
     let mut modules = BTreeMap::new();
     let mut wasm_modules = BTreeMap::new();
+    let mut total_bytes = 0usize;
     collect_app_files(
         &app_dir,
         &app_dir,
         assets_root.as_deref(),
+        &mut total_bytes,
         &mut modules,
         &mut wasm_modules,
     )?;
@@ -225,7 +363,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
     {
         for entry in env_list {
             if let Some((k, v)) = entry.split_once('=') {
-                env.insert(k.to_string(), v.to_string());
+                env.insert(k.to_string(), serde_json::Value::String(v.to_string()));
             }
         }
     }
@@ -233,6 +371,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
     // Standard `PORT` env var (defaults to 8080).
     let container_port = env
         .get("PORT")
+        .and_then(|p| p.as_str())
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(8080);
 
@@ -289,6 +428,7 @@ fn collect_app_files(
     base: &Path,
     current: &Path,
     skip_dir: Option<&Path>,
+    total_bytes: &mut usize,
     modules: &mut BTreeMap<String, String>,
     wasm_modules: &mut BTreeMap<String, String>,
 ) -> Result<()> {
@@ -297,11 +437,16 @@ fn collect_app_files(
     {
         return Ok(());
     }
+    if let Some(name) = current.file_name().and_then(|n| n.to_str())
+        && matches!(name, "node_modules" | ".git")
+    {
+        return Ok(());
+    }
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path: PathBuf = entry.path();
         if path.is_dir() {
-            collect_app_files(base, &path, skip_dir, modules, wasm_modules)?;
+            collect_app_files(base, &path, skip_dir, total_bytes, modules, wasm_modules)?;
             continue;
         }
         let rel = path
@@ -312,10 +457,31 @@ fn collect_app_files(
 
         match path.extension().and_then(|e| e.to_str()) {
             Some("js" | "mjs" | "cjs") => {
-                modules.insert(rel, fs::read_to_string(&path)?);
+                let src = fs::read_to_string(&path)?;
+                *total_bytes += src.len();
+                if *total_bytes > MAX_BUNDLE_BYTES {
+                    return Err(ShimError::InvalidBundle {
+                        path: base.display().to_string(),
+                        reason: format!(
+                            "worker bundle exceeds maximum size of {} MiB",
+                            MAX_BUNDLE_BYTES / (1024 * 1024)
+                        ),
+                    });
+                }
+                modules.insert(rel, src);
             }
             Some("wasm") => {
                 let bytes = fs::read(&path)?;
+                *total_bytes += bytes.len();
+                if *total_bytes > MAX_BUNDLE_BYTES {
+                    return Err(ShimError::InvalidBundle {
+                        path: base.display().to_string(),
+                        reason: format!(
+                            "worker bundle exceeds maximum size of {} MiB",
+                            MAX_BUNDLE_BYTES / (1024 * 1024)
+                        ),
+                    });
+                }
                 let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
                 wasm_modules.insert(rel, b64);
             }

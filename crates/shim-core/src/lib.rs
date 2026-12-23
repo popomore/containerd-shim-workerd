@@ -12,19 +12,26 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::bundle::load_oci_bundle;
+use crate::bundle::{TaskBundleMeta, load_oci_bundle};
 use crate::error::{Result, ShimError};
 use crate::logs::{LogEntry, LogRouter};
 use crate::proxy::spawn_task_proxy;
 use crate::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
-use crate::workerd::{CrashPolicy, WorkerdBackend, WorkerRegistration};
+use crate::workerd::{CrashPolicy, WorkerRegistration, WorkerdBackend};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Total memory budget (MiB) allowed across all active tasks in this workerd pool.
+    /// `0` disables the pool admission cap and defers admission control to Kubernetes.
     pub pool_memory_budget_mb: u64,
     /// Policy when the shared `workerd` process crashes unexpectedly.
     pub crash_policy: CrashPolicy,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CrashRecoveryReport {
+    pub affected_tasks: usize,
+    pub killed_task_ids: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -46,11 +53,7 @@ pub struct SharedShimEngine {
 }
 
 impl SharedShimEngine {
-    pub fn new(
-        config: EngineConfig,
-        backend: Arc<dyn WorkerdBackend>,
-        logs: LogRouter,
-    ) -> Self {
+    pub fn new(config: EngineConfig, backend: Arc<dyn WorkerdBackend>, logs: LogRouter) -> Self {
         Self {
             config,
             tasks: TaskStore::new(),
@@ -72,20 +75,23 @@ impl SharedShimEngine {
     ) -> Result<TaskStateSnapshot> {
         let id = id.into();
         let spec = load_oci_bundle(&bundle_path)?;
+        let meta = TaskBundleMeta::from(&spec);
 
-        let used = self.tasks.total_allocated_memory_mb().await;
-        if used + spec.memory_limit_mb > self.config.pool_memory_budget_mb {
-            return Err(ShimError::MemoryBudgetExceeded {
-                requested_mb: spec.memory_limit_mb,
-                available_mb: self.config.pool_memory_budget_mb.saturating_sub(used),
-            });
+        if self.config.pool_memory_budget_mb > 0 {
+            let used = self.tasks.total_allocated_memory_mb().await;
+            if used + meta.memory_limit_mb > self.config.pool_memory_budget_mb {
+                return Err(ShimError::MemoryBudgetExceeded {
+                    requested_mb: meta.memory_limit_mb,
+                    available_mb: self.config.pool_memory_budget_mb.saturating_sub(used),
+                });
+            }
         }
 
         let (exit_tx, _exit_rx) = watch::channel(None);
         let record = TaskRecord {
             id: id.clone(),
             bundle_path,
-            spec,
+            meta,
             status: TaskStatus::Created,
             generation: 1,
             exit_code: None,
@@ -106,7 +112,7 @@ impl SharedShimEngine {
         id: &str,
         listener: Option<TcpListener>,
     ) -> Result<TaskStateSnapshot> {
-        let (spec, generation) = {
+        let (bundle_path, generation) = {
             let guard = self.tasks.read_map().await;
             let rec = guard
                 .get(id)
@@ -117,9 +123,10 @@ impl SharedShimEngine {
                     reason: format!("expected CREATED, got {:?}", rec.status),
                 });
             }
-            (rec.spec.clone(), rec.generation)
+            (rec.bundle_path.clone(), rec.generation)
         };
 
+        let spec = load_oci_bundle(&bundle_path)?;
         if let Some(assets_root) = &spec.assets_root {
             self.backend.link_assets(id, assets_root)?;
         }
@@ -179,11 +186,12 @@ impl SharedShimEngine {
         let reg = WorkerRegistration::from_spec(&new_spec, next_gen);
         self.backend.register_worker(id, reg).await?;
 
+        let new_meta = TaskBundleMeta::from(&new_spec);
         let mut guard = self.tasks.write_map().await;
         let rec = guard
             .get_mut(id)
             .ok_or_else(|| ShimError::TaskNotFound(id.to_string()))?;
-        rec.spec = new_spec;
+        rec.meta = new_meta;
         rec.generation = next_gen;
         let snap = rec.snapshot();
         self.tasks.emit(TaskEvent::Started {
@@ -267,31 +275,26 @@ impl SharedShimEngine {
         self.logs.clone()
     }
 
-    pub async fn task_bundle_spec(&self, id: &str) -> Result<crate::bundle::WorkerBundleSpec> {
+    pub async fn task_bundle_meta(&self, id: &str) -> Result<TaskBundleMeta> {
         let guard = self.tasks.read_map().await;
         guard
             .get(id)
-            .map(|r| r.spec.clone())
+            .map(|r| r.meta.clone())
             .ok_or_else(|| ShimError::TaskNotFound(id.to_string()))
     }
 
     /// Handles a detected `workerd` process crash according to `EngineConfig::crash_policy`.
-    pub async fn handle_backend_crash(&self) -> Result<usize> {
-        let running_ids: Vec<(String, WorkerRegistration)> = {
+    pub async fn handle_backend_crash(&self) -> Result<CrashRecoveryReport> {
+        let running: Vec<(String, PathBuf, u64)> = {
             let guard = self.tasks.read_map().await;
             guard
                 .values()
                 .filter(|t| t.status == TaskStatus::Running)
-                .map(|t| {
-                    (
-                        t.id.clone(),
-                        WorkerRegistration::from_spec(&t.spec, t.generation),
-                    )
-                })
+                .map(|t| (t.id.clone(), t.bundle_path.clone(), t.generation))
                 .collect()
         };
 
-        let affected = running_ids.len();
+        let affected = running.len();
         let policy_name = match self.config.crash_policy {
             CrashPolicy::Resync => "resync",
             CrashPolicy::FailFast => "fail_fast",
@@ -301,20 +304,31 @@ impl SharedShimEngine {
             policy: policy_name.to_string(),
         });
 
+        let mut killed_task_ids = Vec::new();
         match self.config.crash_policy {
             CrashPolicy::Resync => {
-                for (id, reg) in running_ids {
+                for (id, bundle_path, generation) in running {
+                    let spec = load_oci_bundle(&bundle_path)?;
+                    if let Some(assets_root) = &spec.assets_root {
+                        let _ = self.backend.link_assets(&id, assets_root);
+                    }
+                    let reg = WorkerRegistration::from_spec(&spec, generation);
                     self.backend.register_worker(&id, reg).await?;
                 }
             }
             CrashPolicy::FailFast => {
-                for (id, _) in running_ids {
-                    let _ = self.kill_task(&id, 137).await;
+                for (id, _, _) in running {
+                    if self.kill_task(&id, 137).await.is_ok() {
+                        killed_task_ids.push(id);
+                    }
                 }
             }
         }
 
-        Ok(affected)
+        Ok(CrashRecoveryReport {
+            affected_tasks: affected,
+            killed_task_ids,
+        })
     }
 }
 
@@ -388,8 +402,9 @@ mod tests {
 
         backend.simulate_crash().await;
         assert_eq!(backend.registered_count().await, 0);
-        let recovered = engine.handle_backend_crash().await.unwrap();
-        assert_eq!(recovered, 1);
+        let report = engine.handle_backend_crash().await.unwrap();
+        assert_eq!(report.affected_tasks, 1);
+        assert!(report.killed_task_ids.is_empty());
         assert_eq!(backend.registered_count().await, 1);
 
         let entries = engine.tail_logs("pod-a", 10).await;
@@ -427,8 +442,9 @@ mod tests {
         engine.start_task("pod-failfast", None).await.unwrap();
 
         backend.simulate_crash().await;
-        let affected = engine.handle_backend_crash().await.unwrap();
-        assert_eq!(affected, 1);
+        let report = engine.handle_backend_crash().await.unwrap();
+        assert_eq!(report.affected_tasks, 1);
+        assert_eq!(report.killed_task_ids, vec!["pod-failfast"]);
 
         let snap = engine.state_task("pod-failfast").await.unwrap();
         assert_eq!(snap.status, TaskStatus::Stopped);
@@ -441,48 +457,70 @@ mod tests {
         assert_eq!(token.len(), 64);
 
         let dir = std::env::temp_dir().join(format!("workerd-shim-test-{}", std::process::id()));
-        let cfg_path = crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir)
-            .unwrap();
+        let cfg_path =
+            crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir).unwrap();
 
         let capnp = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
         assert!(capnp.contains("bundled = \"/workerd/r2.js\""));
-        assert!(!capnp.contains(&token), "control token must not be written to disk");
+        assert!(
+            !capnp.contains(&token),
+            "control token must not be written to disk"
+        );
         assert!(dir.join("dispatcher.js").is_file());
         assert!(dir.join("assets").is_dir());
         assert!(dir.join("r2-mounts/r2").is_dir());
 
         {
-            let _backend = crate::workerd::WorkerdProcessBackend::with_owned_runtime_dir(
-                PathBuf::from("workerd"),
-                cfg_path,
-                "127.0.0.1:19999".to_string(),
-                token,
-                128,
-                LogRouter::new(),
-                dir.clone(),
-                true,
-            );
+            let _backend =
+                crate::workerd::WorkerdProcessBackend::new(crate::workerd::WorkerdProcessConfig {
+                    workerd_bin: PathBuf::from("workerd"),
+                    config_capnp: cfg_path,
+                    listen_addr: "127.0.0.1:19999".to_string(),
+                    control_token: token,
+                    isolate_memory_mb: 128,
+                    logs: LogRouter::new(),
+                    runtime_dir: dir.clone(),
+                    cleanup_runtime_dir_on_drop: true,
+                });
         }
-        assert!(!dir.exists(), "owned runtime dir should be cleaned up on drop");
+        assert!(
+            !dir.exists(),
+            "owned runtime dir should be cleaned up on drop"
+        );
     }
 
     #[test]
     fn wrangler_json_schema_validation_accepts_valid_and_rejects_invalid() {
-        let valid = r#"{
+        let valid_jsonc = r#"{
+            // Standard Cloudflare wrangler.jsonc with comments, trailing commas, and typed vars
             "name": "studio",
             "main": "worker.mjs",
             "compatibility_date": "2026-10-29",
             "compatibility_flags": ["fetch_redirect_error"],
+            "vars": {
+                "APP_ENV": "prod",
+                "FEATURE_FLAG": true,
+                "MAX_RETRIES": 3,
+                "NESTED": { "url": "https://example.com//keep" },
+            },
+            /* native assets & R2 bindings */
             "assets": { "directory": "assets", "binding": "ASSETS" },
-            "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "studio-blobs" }]
+            "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "studio-blobs" }],
         }"#;
-        let parsed =
-            crate::bundle::parse_and_validate_wrangler_json(valid, Path::new("wrangler.json"))
-                .unwrap();
+        let parsed = crate::bundle::parse_and_validate_wrangler_json(
+            valid_jsonc,
+            Path::new("wrangler.jsonc"),
+        )
+        .unwrap();
         assert_eq!(parsed.main.as_deref(), Some("worker.mjs"));
         assert_eq!(parsed.r2_buckets.len(), 1);
         assert_eq!(parsed.r2_buckets[0].binding, "BLOBS");
+        assert_eq!(parsed.vars["FEATURE_FLAG"], serde_json::json!(true));
+        assert_eq!(
+            parsed.vars["NESTED"]["url"],
+            serde_json::json!("https://example.com//keep")
+        );
 
         // Invalid compatibility_date format & missing required assets.directory must fail JSON Schema validation
         let invalid = r#"{

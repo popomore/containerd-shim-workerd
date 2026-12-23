@@ -53,10 +53,59 @@ export class AssetProxy extends WorkerEntrypoint {
   async fetch(request) {
     const taskId = this.ctx.props?.taskId;
     if (!taskId) return new Response("assets unavailable", { status: 503 });
+
     const url = new URL(request.url);
+    let decodedReqPath;
+    try {
+      decodedReqPath = decodeURIComponent(url.pathname);
+    } catch {
+      return new Response("bad request", { status: 400 });
+    }
+    if (decodedReqPath.includes("\0") || decodedReqPath.split("/").includes("..")) {
+      return new Response("forbidden", { status: 403 });
+    }
+
+    const encodedTaskId = encodeURIComponent(taskId);
     const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
-    const targetUrl = new URL(`http://assets/${encodeURIComponent(taskId)}${pathname}${url.search}`);
+    const targetUrl = new URL(`http://assets/${encodedTaskId}${pathname}${url.search}`);
+
+    let normalizedDecoded;
+    try {
+      normalizedDecoded = decodeURIComponent(targetUrl.pathname);
+    } catch {
+      return new Response("bad request", { status: 400 });
+    }
+    if (
+      !targetUrl.pathname.startsWith(`/${encodedTaskId}/`) ||
+      !normalizedDecoded.startsWith(`/${taskId}/`) ||
+      normalizedDecoded.split("/").includes("..")
+    ) {
+      return new Response("forbidden", { status: 403 });
+    }
+
     return this.env.NATIVE_ASSETS.fetch(new Request(targetUrl, request));
+  }
+}
+
+/**
+ * Tail Worker attached to each dynamic Pod Isolate to capture `console.*`
+ * output and uncaught exceptions into the Pod's `kubectl logs` stream.
+ */
+export class PodTailWorker extends WorkerEntrypoint {
+  async tail(events) {
+    const taskId = this.ctx.props?.taskId;
+    if (!taskId) return;
+    for (const event of events || []) {
+      for (const log of event.logs || []) {
+        const msg = (log.message || [])
+          .map((m) => (typeof m === "string" ? m : JSON.stringify(m)))
+          .join(" ");
+        emitLog(taskId, log.level || "info", msg);
+      }
+      for (const exc of event.exceptions || []) {
+        emitLog(taskId, "error", `${exc.name || "Error"}: ${exc.message || String(exc)}`);
+      }
+    }
   }
 }
 
@@ -167,13 +216,17 @@ export default {
           workerEnv[binding] = ctx.exports.R2Proxy({ props: { taskId, binding } });
         }
       }
-      return {
+      const workerConfig = {
         compatibilityDate: spec.compatibilityDate || "2026-01-01",
         compatibilityFlags: spec.compatibilityFlags || [],
         mainModule: spec.mainModule || "index.js",
         modules: buildModules(spec),
         env: workerEnv,
       };
+      if (ctx?.exports?.PodTailWorker) {
+        workerConfig.tails = [ctx.exports.PodTailWorker({ props: { taskId } })];
+      }
+      return workerConfig;
     });
 
     try {

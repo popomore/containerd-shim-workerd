@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast, watch};
 
-use crate::bundle::WorkerBundleSpec;
+use crate::bundle::TaskBundleMeta;
 use crate::error::{Result, ShimError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,17 +30,30 @@ pub struct TaskStateSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskEvent {
-    Created { id: String },
-    Started { id: String, generation: u64 },
-    Exited { id: String, exit_code: u32 },
-    Deleted { id: String },
-    BackendCrashDetected { affected_tasks: usize, policy: String },
+    Created {
+        id: String,
+    },
+    Started {
+        id: String,
+        generation: u64,
+    },
+    Exited {
+        id: String,
+        exit_code: u32,
+    },
+    Deleted {
+        id: String,
+    },
+    BackendCrashDetected {
+        affected_tasks: usize,
+        policy: String,
+    },
 }
 
 pub(crate) struct TaskRecord {
     pub id: String,
     pub bundle_path: PathBuf,
-    pub spec: WorkerBundleSpec,
+    pub meta: TaskBundleMeta,
     pub status: TaskStatus,
     pub generation: u64,
     pub exit_code: Option<u32>,
@@ -57,7 +70,7 @@ impl TaskRecord {
             generation: self.generation,
             exit_code: self.exit_code,
             listen_addr: self.listen_addr,
-            memory_limit_mb: self.spec.memory_limit_mb,
+            memory_limit_mb: self.meta.memory_limit_mb,
         }
     }
 }
@@ -96,7 +109,7 @@ impl TaskStore {
         guard
             .values()
             .filter(|t| t.status != TaskStatus::Stopped)
-            .map(|t| t.spec.memory_limit_mb)
+            .map(|t| t.meta.memory_limit_mb)
             .sum()
     }
 

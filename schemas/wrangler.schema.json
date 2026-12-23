@@ -33,9 +33,7 @@
     },
     "vars": {
       "type": "object",
-      "additionalProperties": {
-        "type": "string"
-      }
+      "additionalProperties": true
     },
     "assets": {
       "type": "object",
