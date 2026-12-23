@@ -130,8 +130,13 @@ mod imp {
         async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T {
             let workerd_bin = std::env::var("WORKERD_BIN")
                 .unwrap_or_else(|_| "/usr/local/bin/workerd".to_string());
-            let listen_addr = std::env::var("WORKERD_ADDR")
-                .unwrap_or_else(|_| "127.0.0.1:18787".to_string());
+            let listen_addr = match std::env::var("WORKERD_ADDR") {
+                Ok(addr) if !addr.is_empty() => addr,
+                _ => shim_core::workerd::pick_free_local_addr().unwrap_or_else(|e| {
+                    error!("failed to allocate ephemeral port for workerd: {e}");
+                    "127.0.0.1:18787".to_string()
+                }),
+            };
             let token = std::env::var("WORKERD_TOKEN").unwrap_or_else(|_| {
                 shim_core::workerd::generate_random_token().unwrap_or_else(|e| {
                     error!("failed to generate random control token: {e}");

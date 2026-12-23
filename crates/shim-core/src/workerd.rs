@@ -113,6 +113,12 @@ pub fn generate_random_token() -> Result<String> {
     Ok(hex)
 }
 
+/// Picks an ephemeral free loopback `127.0.0.1:<port>` address from the OS.
+pub fn pick_free_local_addr() -> Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.to_string())
+}
+
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
 /// and talks to the embedded Host Dispatcher over local HTTP.
 pub struct WorkerdProcessBackend {
