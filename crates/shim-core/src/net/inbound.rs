@@ -18,6 +18,9 @@ use tracing::debug;
 
 use crate::consts::protocol;
 use crate::error::Result;
+use crate::net::http::{
+    connection_header_tokens, is_hop_by_hop, spawn_upgrade_bridge, text_response,
+};
 use crate::runtime::workerd::{ForwardRequest, WorkerdBackend};
 
 #[derive(Clone)]
@@ -64,31 +67,6 @@ pub async fn spawn_task_proxy(
     Ok((local_addr, shutdown_tx))
 }
 
-fn is_hop_by_hop_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
-}
-
-fn connection_header_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
-    headers
-        .get_all("connection")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .map(|tok| tok.trim().to_ascii_lowercase())
-        .filter(|tok| !tok.is_empty())
-        .collect()
-}
-
 async fn proxy_handler(
     State(state): State<ProxyState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -130,7 +108,7 @@ async fn proxy_handler(
         .iter()
         .filter_map(|(k, v)| {
             let name = k.as_str();
-            if is_hop_by_hop_header(name)
+            if is_hop_by_hop(name, false)
                 || name.eq_ignore_ascii_case(protocol::HEADER_TASK_ID)
                 || extra_hop.iter().any(|h| h.eq_ignore_ascii_case(name))
             {
@@ -158,7 +136,7 @@ async fn proxy_handler(
             let mut builder = Response::builder()
                 .status(StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY));
             for (k, v) in resp.headers {
-                if is_hop_by_hop_header(&k) {
+                if is_hop_by_hop(&k, false) {
                     continue;
                 }
                 if let (Ok(name), Ok(val)) = (
@@ -170,10 +148,7 @@ async fn proxy_handler(
             }
             builder.body(resp.body).unwrap()
         }
-        Err(err) => Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .body(Body::from(format!("shim proxy error: {err}")))
-            .unwrap(),
+        Err(err) => text_response(StatusCode::BAD_GATEWAY, &format!("shim proxy error: {err}")),
     }
 }
 
@@ -226,10 +201,7 @@ async fn handle_inbound_upgrade(
         if name.eq_ignore_ascii_case(protocol::HEADER_TASK_ID) {
             continue;
         }
-        if is_hop_by_hop_header(name)
-            && !name.eq_ignore_ascii_case("connection")
-            && !name.eq_ignore_ascii_case("upgrade")
-        {
+        if is_hop_by_hop(name, true) {
             continue;
         }
         builder = builder.header(k, v);
@@ -249,23 +221,18 @@ async fn handle_inbound_upgrade(
                 out = out.header(k, v);
             }
             let upstream_upgrade = hyper::upgrade::on(&mut resp);
-            let tid = task_id.to_string();
-            tokio::spawn(async move {
-                match tokio::try_join!(client_upgrade, upstream_upgrade) {
-                    Ok((client_io, upstream_io)) => {
-                        let mut c = TokioIo::new(client_io);
-                        let mut u = TokioIo::new(upstream_io);
-                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
-                    }
-                    Err(e) => debug!(task_id = %tid, "inbound upgrade bridge error: {e}"),
-                }
-            });
+            spawn_upgrade_bridge(
+                "inbound",
+                task_id.to_string(),
+                client_upgrade,
+                upstream_upgrade,
+            );
             out.body(Body::empty()).unwrap()
         }
         Ok(resp) => {
             let mut out = Response::builder().status(resp.status());
             for (k, v) in resp.headers() {
-                if !is_hop_by_hop_header(k.as_str()) {
+                if !is_hop_by_hop(k.as_str(), false) {
                     out = out.header(k, v);
                 }
             }
@@ -355,19 +322,21 @@ mod tests {
             .await
             .unwrap();
 
-        let client = reqwest::Client::new();
-        let resp = client
-            .get(format!("http://{addr}/hello?a=1"))
+        let client = crate::net::http::build_test_http_client();
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("http://{addr}/hello?a=1"))
             .header("host", "app.example.test")
             .header("x-workerd-task-id", "spoofed-pod")
             .header("connection", "x-custom-hop")
             .header("x-custom-hop", "should-be-stripped")
             .header("x-keep-me", "yes")
-            .send()
-            .await
+            .body(Body::empty())
             .unwrap();
+        let resp = client.request(req).await.unwrap();
         assert_eq!(resp.status(), 200);
-        assert_eq!(resp.text().await.unwrap(), "ok");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"ok");
 
         let hdrs = recorded.lock().await;
         assert!(
@@ -401,9 +370,8 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = reqwest::Client::new()
-            .get(format!("http://{addr}/"))
-            .send()
+        let resp = crate::net::http::build_test_http_client()
+            .get(format!("http://{addr}/").parse().unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), 502);

@@ -12,8 +12,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::error::{Result, ShimError};
+use crate::net::inbound::spawn_task_proxy;
 use crate::net::outbound::OutboundPoolRegistry;
-use crate::net::proxy::spawn_task_proxy;
 use crate::oci::bundle::{TaskBundleMeta, load_oci_bundle};
 use crate::oci::task::{TaskEvent, TaskRecord, TaskStateSnapshot, TaskStatus, TaskStore};
 use crate::runtime::logs::{LogEntry, LogRouter};
@@ -383,21 +383,23 @@ mod tests {
         assert_eq!(started.status, TaskStatus::Running);
         let addr = started.listen_addr.expect("proxy listen addr");
 
-        let client = reqwest::Client::new();
+        let client = crate::net::http::build_test_http_client();
         let probe = client
-            .get(format!("http://{addr}/healthz"))
-            .send()
+            .get(format!("http://{addr}/healthz").parse().unwrap())
             .await
             .unwrap();
         assert_eq!(probe.status(), 200);
 
         let resp = client
-            .get(format!("http://{addr}/hello"))
-            .send()
+            .get(format!("http://{addr}/hello").parse().unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
-        let json: serde_json::Value = resp.json().await.unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["taskId"], "pod-a");
         assert_eq!(json["app"], "hello-js");
         assert_eq!(json["hasSecret"], true);
