@@ -19,6 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
+use crate::consts::{defaults, env as env_keys, protocol};
 use crate::error::{Result, ShimError};
 use crate::oci::bundle::{R2BucketBinding, WorkerBundleSpec};
 #[cfg(test)]
@@ -184,13 +185,13 @@ impl WorkerdProcessBackend {
         runtime_dir: &Path,
         r2_state_dir: Option<&Path>,
     ) -> Result<PathBuf> {
-        fs::create_dir_all(runtime_dir.join("assets"))?;
+        fs::create_dir_all(runtime_dir.join(defaults::ASSETS_DIR_NAME))?;
         #[cfg(unix)]
         fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
 
-        let r2_mounts_link = runtime_dir.join("r2-mounts");
+        let r2_mounts_link = runtime_dir.join(defaults::R2_MOUNTS_DIR_NAME);
         if let Some(persistent_r2) = r2_state_dir {
-            fs::create_dir_all(persistent_r2.join("r2"))?;
+            fs::create_dir_all(persistent_r2.join(defaults::R2_SUBDIR_NAME))?;
             #[cfg(unix)]
             {
                 let _ = fs::set_permissions(persistent_r2, fs::Permissions::from_mode(0o700));
@@ -200,13 +201,16 @@ impl WorkerdProcessBackend {
                 }
             }
             #[cfg(not(unix))]
-            fs::create_dir_all(r2_mounts_link.join("r2"))?;
+            fs::create_dir_all(r2_mounts_link.join(defaults::R2_SUBDIR_NAME))?;
         } else {
-            fs::create_dir_all(r2_mounts_link.join("r2"))?;
+            fs::create_dir_all(r2_mounts_link.join(defaults::R2_SUBDIR_NAME))?;
         }
 
-        fs::write(runtime_dir.join("dispatcher.js"), EMBEDDED_DISPATCHER_JS)?;
-        let config_path = runtime_dir.join("config.capnp");
+        fs::write(
+            runtime_dir.join(defaults::DISPATCHER_JS_NAME),
+            EMBEDDED_DISPATCHER_JS,
+        )?;
+        let config_path = runtime_dir.join(defaults::CONFIG_CAPNP_NAME);
         fs::write(&config_path, EMBEDDED_CONFIG_CAPNP)?;
 
         Ok(config_path)
@@ -227,7 +231,7 @@ impl WorkerdProcessBackend {
             data_builder = data_builder.unix_socket(cfg.socket_path.clone());
         }
         Self {
-            base_url: "http://workerd.local".to_string(),
+            base_url: protocol::WORKERD_UDS_BASE_URL.to_string(),
             socket_path: cfg.socket_path,
             control_token: cfg.control_token,
             isolate_memory_mb: cfg.isolate_memory_mb,
@@ -251,9 +255,9 @@ impl WorkerdProcessBackend {
             .arg("--socket-addr")
             .arg(format!("http=unix:{}", self.socket_path.display()))
             .arg(&self.config_capnp)
-            .env("SHIM_CONTROL_TOKEN", &self.control_token)
+            .env(env_keys::SHIM_CONTROL_TOKEN, &self.control_token)
             .env(
-                "WORKERD_ISOLATE_MEMORY_MB",
+                env_keys::WORKERD_ISOLATE_MEMORY_MB,
                 self.isolate_memory_mb.to_string(),
             )
             .stdout(std::process::Stdio::piped())
@@ -350,7 +354,11 @@ impl WorkerdBackend for WorkerdProcessBackend {
         reg: WorkerRegistration,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = format!("{}/_shim/workers/{task_id}", self.base_url);
+            let url = format!(
+                "{}{}/{task_id}",
+                self.base_url,
+                protocol::PATH_WORKERS_PREFIX
+            );
             let resp = self
                 .control_client
                 .put(url)
@@ -372,7 +380,11 @@ impl WorkerdBackend for WorkerdProcessBackend {
 
     fn evict_worker<'a>(&'a self, task_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = format!("{}/_shim/workers/{task_id}", self.base_url);
+            let url = format!(
+                "{}{}/{task_id}",
+                self.base_url,
+                protocol::PATH_WORKERS_PREFIX
+            );
             let resp = self
                 .control_client
                 .delete(url)
@@ -393,7 +405,7 @@ impl WorkerdBackend for WorkerdProcessBackend {
 
     fn health<'a>(&'a self) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            let url = format!("{}/_shim/health", self.base_url);
+            let url = format!("{}{}", self.base_url, protocol::PATH_HEALTH);
             let resp = self
                 .control_client
                 .get(url)
@@ -418,11 +430,11 @@ impl WorkerdBackend for WorkerdProcessBackend {
             let mut builder = self
                 .data_client
                 .request(method, url)
-                .header("x-workerd-task-id", task_id)
+                .header(protocol::HEADER_TASK_ID, task_id)
                 .body(reqwest::Body::wrap_stream(req_stream));
 
             for (k, v) in req.headers {
-                if !k.eq_ignore_ascii_case("x-workerd-task-id") {
+                if !k.eq_ignore_ascii_case(protocol::HEADER_TASK_ID) {
                     builder = builder.header(k, v);
                 }
             }
@@ -453,7 +465,10 @@ impl WorkerdBackend for WorkerdProcessBackend {
     }
 
     fn link_assets(&self, task_id: &str, assets_root: &Path) -> Result<()> {
-        let link_path = self.runtime_dir.join("assets").join(task_id);
+        let link_path = self
+            .runtime_dir
+            .join(defaults::ASSETS_DIR_NAME)
+            .join(task_id);
         let _ = fs::remove_file(&link_path);
         #[cfg(unix)]
         std::os::unix::fs::symlink(assets_root, &link_path)?;
@@ -461,7 +476,10 @@ impl WorkerdBackend for WorkerdProcessBackend {
     }
 
     fn unlink_assets(&self, task_id: &str) {
-        let link_path = self.runtime_dir.join("assets").join(task_id);
+        let link_path = self
+            .runtime_dir
+            .join(defaults::ASSETS_DIR_NAME)
+            .join(task_id);
         let _ = fs::remove_file(&link_path);
     }
 

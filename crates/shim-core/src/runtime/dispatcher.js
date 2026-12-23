@@ -5,6 +5,16 @@
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
+const HEADER_TASK_ID = "x-workerd-task-id";
+const HEADER_TARGET_URL = "x-workerd-target-url";
+const CONTROL_PREFIX = "/_shim/";
+const PATH_HEALTH = "/_shim/health";
+const WORKER_ROUTE_RE = /^\/_shim\/workers\/([^/]+)$/;
+const OUTBOUND_ORIGIN = "http://shim-outbound";
+const ASSETS_ORIGIN = "http://assets";
+const DEFAULT_COMPATIBILITY_DATE = "2026-01-01";
+const DEFAULT_MAIN_MODULE = "index.js";
+
 /** @type {Map<string, any>} */
 const registry = new Map();
 
@@ -67,7 +77,7 @@ export class AssetProxy extends WorkerEntrypoint {
 
     const encodedTaskId = encodeURIComponent(taskId);
     const pathname = url.pathname.endsWith("/") ? `${url.pathname}index.html` : url.pathname;
-    const targetUrl = new URL(`http://assets/${encodedTaskId}${pathname}${url.search}`);
+    const targetUrl = new URL(`${ASSETS_ORIGIN}/${encodedTaskId}${pathname}${url.search}`);
 
     let normalizedDecoded;
     try {
@@ -97,9 +107,9 @@ export class OutboundProxy extends WorkerEntrypoint {
     const taskId = this.ctx.props?.taskId;
     if (!taskId) return new Response("outbound unavailable", { status: 503 });
     const headers = new Headers(request.headers);
-    headers.set("x-workerd-task-id", taskId);
-    headers.set("x-workerd-target-url", request.url);
-    const proxyReq = new Request("http://shim-outbound/", new Request(request, { headers }));
+    headers.set(HEADER_TASK_ID, taskId);
+    headers.set(HEADER_TARGET_URL, request.url);
+    const proxyReq = new Request(`${OUTBOUND_ORIGIN}/`, new Request(request, { headers }));
     return this.env.SHIM_OUTBOUND.fetch(proxyReq);
   }
 }
@@ -180,19 +190,19 @@ export default {
     const url = new URL(request.url);
 
     // 1. Control Plane API (called only by Rust Shared Shim)
-    if (url.pathname.startsWith("/_shim/")) {
+    if (url.pathname.startsWith(CONTROL_PREFIX)) {
       if (!checkControlAuth(request, env)) {
         return new Response("unauthorized", { status: 401 });
       }
 
-      if (url.pathname === "/_shim/health" && request.method === "GET") {
+      if (url.pathname === PATH_HEALTH && request.method === "GET") {
         return Response.json({
           status: "ok",
           activeWorkers: registry.size,
         });
       }
 
-      const match = url.pathname.match(/^\/_shim\/workers\/([^/]+)$/);
+      const match = url.pathname.match(WORKER_ROUTE_RE);
       if (match) {
         const taskId = decodeURIComponent(match[1]);
 
@@ -214,7 +224,7 @@ export default {
     }
 
     // 2. Data Plane Dispatch (forwarded by Pod Sandbox Network Proxy)
-    const taskId = request.headers.get("x-workerd-task-id");
+    const taskId = request.headers.get(HEADER_TASK_ID);
     if (!taskId) {
       return new Response("missing X-Workerd-Task-Id header", { status: 400 });
     }
@@ -232,7 +242,7 @@ export default {
       let payload = spec;
       if (!payload.modules || Object.keys(payload.modules).length === 0) {
         const bundleResp = await env.SHIM_OUTBOUND.fetch(
-          `http://shim-outbound/_shim/bundle/${encodeURIComponent(taskId)}`,
+          `${OUTBOUND_ORIGIN}/_shim/bundle/${encodeURIComponent(taskId)}`,
           {
             headers: {
               authorization: `Bearer ${env.SHIM_CONTROL_TOKEN || ""}`,
@@ -259,9 +269,9 @@ export default {
         }
       }
       const workerConfig = {
-        compatibilityDate: spec.compatibilityDate || "2026-01-01",
+        compatibilityDate: spec.compatibilityDate || DEFAULT_COMPATIBILITY_DATE,
         compatibilityFlags: spec.compatibilityFlags || [],
-        mainModule: spec.mainModule || "index.js",
+        mainModule: spec.mainModule || DEFAULT_MAIN_MODULE,
         modules: buildModules(payload),
         env: workerEnv,
       };
@@ -276,7 +286,7 @@ export default {
 
     try {
       const forwardedHeaders = new Headers(request.headers);
-      forwardedHeaders.delete("x-workerd-task-id");
+      forwardedHeaders.delete(HEADER_TASK_ID);
       const forwardedReq = new Request(request, { headers: forwardedHeaders });
       const resp = await worker.getEntrypoint().fetch(forwardedReq);
       emitLog(taskId, "info", `${request.method} ${url.pathname} -> ${resp.status}`);

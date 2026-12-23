@@ -51,6 +51,7 @@ use tokio_rustls::TlsConnector;
 use tower_service::Service;
 use tracing::{debug, warn};
 
+use crate::consts::protocol;
 #[cfg(unix)]
 use crate::error::Result;
 use crate::oci::task::{TaskNetworkContext, TaskStore};
@@ -450,7 +451,7 @@ pub async fn spawn_outbound_proxy(
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
 
     let app = Router::new()
-        .route("/_shim/bundle/{task_id}", get(bundle_handler))
+        .route(protocol::ROUTE_BUNDLE, get(bundle_handler))
         .route("/", any(outbound_handler))
         .route("/{*path}", any(outbound_handler))
         .with_state(OutboundState {
@@ -474,7 +475,7 @@ async fn bundle_handler(
     req: Request<Body>,
 ) -> Response<Body> {
     // Reject requests routed through user `OutboundProxy` (which always sets `x-workerd-target-url`).
-    if req.headers().contains_key("x-workerd-target-url") {
+    if req.headers().contains_key(protocol::HEADER_TARGET_URL) {
         return text_response(StatusCode::FORBIDDEN, "forbidden");
     }
     let expected = format!("Bearer {}", state.control_token);
@@ -535,7 +536,7 @@ async fn outbound_handler(
 ) -> Response<Body> {
     let Some(task_id) = req
         .headers()
-        .get("x-workerd-task-id")
+        .get(protocol::HEADER_TASK_ID)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
     else {
@@ -544,7 +545,7 @@ async fn outbound_handler(
 
     let Some(target_url_str) = req
         .headers()
-        .get("x-workerd-target-url")
+        .get(protocol::HEADER_TARGET_URL)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
     else {
@@ -609,8 +610,8 @@ async fn outbound_handler(
         let name = k.as_str();
         if is_hop_by_hop(name, false)
             || name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("x-workerd-task-id")
-            || name.eq_ignore_ascii_case("x-workerd-target-url")
+            || name.eq_ignore_ascii_case(protocol::HEADER_TASK_ID)
+            || name.eq_ignore_ascii_case(protocol::HEADER_TARGET_URL)
         {
             continue;
         }
@@ -727,8 +728,8 @@ async fn handle_outbound_upgrade(
         let name = k.as_str();
         if is_hop_by_hop(name, true)
             || name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("x-workerd-task-id")
-            || name.eq_ignore_ascii_case("x-workerd-target-url")
+            || name.eq_ignore_ascii_case(protocol::HEADER_TASK_ID)
+            || name.eq_ignore_ascii_case(protocol::HEADER_TARGET_URL)
         {
             continue;
         }

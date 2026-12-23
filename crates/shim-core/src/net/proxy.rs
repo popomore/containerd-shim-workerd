@@ -16,6 +16,7 @@ use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tracing::debug;
 
+use crate::consts::protocol;
 use crate::error::Result;
 use crate::runtime::workerd::{ForwardRequest, WorkerdBackend};
 
@@ -93,14 +94,20 @@ async fn proxy_handler(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     mut req: Request<Body>,
 ) -> Response<Body> {
-    if !req.headers().contains_key("x-forwarded-for")
+    if !req.headers().contains_key(protocol::HEADER_X_FORWARDED_FOR)
         && let Ok(val) = HeaderValue::from_str(&peer_addr.ip().to_string())
     {
-        req.headers_mut().insert("x-forwarded-for", val);
-    }
-    if !req.headers().contains_key("x-forwarded-proto") {
         req.headers_mut()
-            .insert("x-forwarded-proto", HeaderValue::from_static("http"));
+            .insert(protocol::HEADER_X_FORWARDED_FOR, val);
+    }
+    if !req
+        .headers()
+        .contains_key(protocol::HEADER_X_FORWARDED_PROTO)
+    {
+        req.headers_mut().insert(
+            protocol::HEADER_X_FORWARDED_PROTO,
+            HeaderValue::from_static("http"),
+        );
     }
 
     #[cfg(unix)]
@@ -124,7 +131,7 @@ async fn proxy_handler(
         .filter_map(|(k, v)| {
             let name = k.as_str();
             if is_hop_by_hop_header(name)
-                || name.eq_ignore_ascii_case("x-workerd-task-id")
+                || name.eq_ignore_ascii_case(protocol::HEADER_TASK_ID)
                 || extra_hop.iter().any(|h| h.eq_ignore_ascii_case(name))
             {
                 return None;
@@ -212,11 +219,11 @@ async fn handle_inbound_upgrade(
     let mut builder = hyper::Request::builder()
         .method(req.method().clone())
         .uri(pq)
-        .header("x-workerd-task-id", task_id);
+        .header(protocol::HEADER_TASK_ID, task_id);
 
     for (k, v) in req.headers() {
         let name = k.as_str();
-        if name.eq_ignore_ascii_case("x-workerd-task-id") {
+        if name.eq_ignore_ascii_case(protocol::HEADER_TASK_ID) {
             continue;
         }
         if is_hop_by_hop_header(name)

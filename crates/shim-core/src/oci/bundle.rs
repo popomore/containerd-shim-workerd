@@ -7,6 +7,7 @@ use base64::Engine;
 use oci_spec::runtime::{LinuxNamespaceType, Spec};
 use serde::{Deserialize, Serialize};
 
+use crate::consts::{cri, defaults, env as env_keys};
 use crate::error::{Result, ShimError};
 
 const WRANGLER_SCHEMA_JSON: &str = include_str!("../../../../schemas/wrangler.schema.json");
@@ -49,7 +50,7 @@ pub struct WranglerAssets {
 }
 
 fn default_assets_binding() -> String {
-    "ASSETS".to_string()
+    defaults::ASSETS_BINDING.to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -231,7 +232,7 @@ pub fn parse_and_validate_wrangler_json(raw: &str, path: &Path) -> Result<Wrangl
 /// Quick inspection of standard OCI `config.json` to detect CRI Pod Sandbox containers
 /// and extract the Pod's CNI Network Namespace path.
 pub fn inspect_oci_container_kind(bundle_dir: impl AsRef<Path>) -> Result<(bool, Option<String>)> {
-    let config_path = bundle_dir.as_ref().join("config.json");
+    let config_path = bundle_dir.as_ref().join(defaults::OCI_CONFIG_FILE);
     let spec = Spec::load(&config_path).map_err(|e| ShimError::InvalidBundle {
         path: config_path.display().to_string(),
         reason: e.to_string(),
@@ -240,8 +241,8 @@ pub fn inspect_oci_container_kind(bundle_dir: impl AsRef<Path>) -> Result<(bool,
     let is_sandbox = spec
         .annotations()
         .as_ref()
-        .and_then(|a| a.get("io.kubernetes.cri.container-type"))
-        .map(|v| v == "sandbox")
+        .and_then(|a| a.get(cri::ANN_CONTAINER_TYPE))
+        .map(|v| v == cri::CONTAINER_TYPE_SANDBOX)
         .unwrap_or(false);
 
     let netns = extract_netns(&spec);
@@ -254,7 +255,7 @@ pub fn inspect_oci_container_kind(bundle_dir: impl AsRef<Path>) -> Result<(bool,
 /// `linux.namespaces`) and Cloudflare `wrangler.json` conventions (validated via JSON Schema).
 pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec> {
     let bundle_dir = bundle_dir.as_ref();
-    let config_path = bundle_dir.join("config.json");
+    let config_path = bundle_dir.join(defaults::OCI_CONFIG_FILE);
     let spec = Spec::load(&config_path).map_err(|e| ShimError::InvalidBundle {
         path: config_path.display().to_string(),
         reason: e.to_string(),
@@ -264,7 +265,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         .root()
         .as_ref()
         .map(|r| r.path().as_path())
-        .unwrap_or_else(|| Path::new("rootfs"));
+        .unwrap_or_else(|| Path::new(defaults::OCI_ROOTFS_DIR));
     let rootfs_dir = bundle_dir.join(rootfs_rel);
 
     // Resolve application directory from standard OCI `process.cwd` (WORKDIR), defaulting to `/app`.
@@ -278,7 +279,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
                 .to_string()
         })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "app".to_string());
+        .unwrap_or_else(|| defaults::OCI_APP_DIR.to_string());
     let app_dir = rootfs_dir.join(&cwd_rel);
     if !app_dir.is_dir() {
         return Err(ShimError::InvalidBundle {
@@ -289,8 +290,8 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
 
     // Load and JSON-Schema-validate `wrangler.json` or `wrangler.jsonc` when present.
     let wrangler_path = {
-        let json = app_dir.join("wrangler.json");
-        let jsonc = app_dir.join("wrangler.jsonc");
+        let json = app_dir.join(defaults::WRANGLER_JSON);
+        let jsonc = app_dir.join(defaults::WRANGLER_JSONC);
         if json.is_file() {
             Some(json)
         } else if jsonc.is_file() {
@@ -384,10 +385,10 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
 
     // Standard `PORT` env var (defaults to 8080).
     let container_port = env
-        .get("PORT")
+        .get(env_keys::PORT)
         .and_then(|p| p.as_str())
         .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(8080);
+        .unwrap_or(defaults::CONTAINER_PORT);
 
     // Use OCI cgroup memory limit (from Kubernetes `resources.limits.memory`), defaulting to 32 MiB when unset.
     let memory_limit_mb = spec
@@ -398,7 +399,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         .and_then(|m| m.limit())
         .filter(|&bytes| bytes > 0)
         .map(|bytes| ((bytes as u64) / (1024 * 1024)).max(1))
-        .unwrap_or(32);
+        .unwrap_or(defaults::TASK_MEMORY_LIMIT_MB);
 
     let annotations: BTreeMap<String, String> = spec
         .annotations()
@@ -407,11 +408,11 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         .unwrap_or_default();
 
     let k8s_ns = annotations
-        .get("io.kubernetes.cri.sandbox-namespace")
+        .get(cri::ANN_SANDBOX_NAMESPACE)
         .map(String::as_str)
         .filter(|s| !s.is_empty());
     let k8s_pod = annotations
-        .get("io.kubernetes.cri.sandbox-name")
+        .get(cri::ANN_SANDBOX_NAME)
         .map(String::as_str)
         .filter(|s| !s.is_empty());
 
@@ -442,7 +443,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         main_module,
         compatibility_date: wrangler
             .compatibility_date
-            .unwrap_or_else(|| "2026-01-01".to_string()),
+            .unwrap_or_else(|| defaults::COMPATIBILITY_DATE.to_string()),
         compatibility_flags: wrangler.compatibility_flags,
         modules,
         wasm_modules,
@@ -450,8 +451,8 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         memory_limit_mb,
         container_port,
         netns_path: extract_netns(&spec),
-        resolv_conf_path: extract_mount_source(&spec, "/etc/resolv.conf"),
-        hosts_path: extract_mount_source(&spec, "/etc/hosts"),
+        resolv_conf_path: extract_mount_source(&spec, defaults::OCI_RESOLV_CONF_PATH),
+        hosts_path: extract_mount_source(&spec, defaults::OCI_HOSTS_PATH),
         assets_root,
         assets_binding,
         r2_buckets,
