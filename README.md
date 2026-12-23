@@ -76,4 +76,4 @@ See the full [K3s verification report](docs/k3s-verification.md) for details and
 
 ## License
 
-`containerd-shim-workerd` is licensed under the [Apache License 2.0](LICENSE).
+`containerd-shim-workerd` is licensed under the [MIT License](LICENSE).
