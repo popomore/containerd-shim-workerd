@@ -21,6 +21,6 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-trait = "0.1"
-containerd-shim = { version = "0.12", features = ["async"] }
+containerd-shim = { version = "0.13", features = ["async"] }
 containerd-shim-protos = { version = "0.12", features = ["async"] }
 libc = "0.2"
