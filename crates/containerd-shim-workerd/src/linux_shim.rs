@@ -2,12 +2,14 @@
 //!
 //! Implements a **shared** Runtime v2 Shim where multiple Kubernetes Pods reuse:
 //! - One `containerd-shim-workerd-v1` daemon process (via constant grouping `"workerd-shared-pool"`)
-//! - One supervised vanilla `workerd --experimental` process with `workerLoader` binding
-//! - Per-Pod HTTP ingress listeners bound directly inside each Pod's Network Namespace (`setns`)
+//! - One supervised vanilla `workerd --experimental` process with native `workerLoader`,
+//!   `AssetsService`, `ClusterBucket` (`/workerd/r2.js`), and `WORKERD_ISOLATE_MEMORY_MB`
+//! - Per-Pod streaming HTTP ingress listeners bound directly inside each Pod's CNI NetNS (`setns`)
 
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::HashMap;
+    use std::ffi::CString;
     use std::fs::File;
     use std::os::fd::AsRawFd;
     use std::path::{Path, PathBuf};
@@ -46,8 +48,18 @@ mod imp {
         ts
     }
 
-    fn to_ttrpc_err(msg: impl ToString) -> ttrpc::Error {
-        ttrpc::Error::RpcStatus(ttrpc::get_status(ttrpc::Code::INTERNAL, msg.to_string()))
+    /// Maps `ShimError` to standard containerd Runtime v2 TTRPC status codes.
+    fn shim_err_to_ttrpc(err: ShimError) -> ttrpc::Error {
+        let code = match &err {
+            ShimError::TaskNotFound(_) => ttrpc::Code::NOT_FOUND,
+            ShimError::TaskAlreadyExists(_) => ttrpc::Code::ALREADY_EXISTS,
+            ShimError::InvalidBundle { .. } | ShimError::InvalidState { .. } => {
+                ttrpc::Code::INVALID_ARGUMENT
+            }
+            ShimError::MemoryBudgetExceeded { .. } => ttrpc::Code::RESOURCE_EXHAUSTED,
+            ShimError::Backend(_) | ShimError::Io(_) | ShimError::Json(_) => ttrpc::Code::INTERNAL,
+        };
+        ttrpc::Error::RpcStatus(ttrpc::get_status(code, err.to_string()))
     }
 
     fn bind_in_pod_netns(netns_path: &Path, port: u16) -> Result<tokio::net::TcpListener> {
@@ -55,7 +67,7 @@ mod imp {
         let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<std::net::TcpListener>>();
 
         // Enter Pod NetNS on a dedicated short-lived OS thread so Tokio worker threads
-        // remain in the Host Network Namespace (able to reach 127.0.0.1:18787 workerd).
+        // remain in the Host Network Namespace (able to reach loopback workerd).
         std::thread::spawn(move || {
             let res = (|| -> std::io::Result<std::net::TcpListener> {
                 let file = File::open(&netns_path)?;
@@ -88,6 +100,7 @@ mod imp {
     struct ContainerMeta {
         bundle: String,
         stdout: String,
+        stderr: String,
         rootfs_mounted: bool,
         exited_at: Option<Timestamp>,
     }
@@ -109,8 +122,6 @@ mod imp {
         }
 
         async fn start_shim(&mut self, opts: StartOpts) -> containerd_shim::Result<String> {
-            // Use a constant grouping ID so all Pods with `runtimeClassName: workerd-shared`
-            // share a single Shim daemon process and a single TTRPC Unix socket!
             let address = spawn(opts, SHARED_GROUPING_ID, Vec::new()).await?;
             Ok(address)
         }
@@ -137,6 +148,10 @@ mod imp {
                     "127.0.0.1:18787".to_string()
                 }),
             };
+            let isolate_memory_mb = std::env::var("WORKERD_ISOLATE_MEMORY_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(128);
             let token = std::env::var("WORKERD_TOKEN").unwrap_or_else(|_| {
                 shim_core::workerd::generate_random_token().unwrap_or_else(|e| {
                     error!("failed to generate random control token: {e}");
@@ -144,20 +159,26 @@ mod imp {
                 })
             });
 
-            let (config_capnp, owned_runtime_dir) = match std::env::var("WORKERD_CONFIG") {
-                Ok(path) if !path.is_empty() => (PathBuf::from(path), None),
+            let base_dir = PathBuf::from(
+                std::env::var("WORKERD_RUNTIME_DIR")
+                    .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
+            );
+            let proc_dir = base_dir.join(format!("pid-{}", std::process::id()));
+
+            let (config_capnp, runtime_dir, cleanup_on_drop) = match std::env::var("WORKERD_CONFIG")
+            {
+                Ok(path) if !path.is_empty() => {
+                    let p = PathBuf::from(path);
+                    let dir = p.parent().unwrap_or(Path::new("/tmp")).to_path_buf();
+                    (p, dir, false)
+                }
                 _ => {
-                    let base_dir = PathBuf::from(
-                        std::env::var("WORKERD_RUNTIME_DIR")
-                            .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
-                    );
-                    let proc_dir = base_dir.join(format!("pid-{}", std::process::id()));
                     let cfg = WorkerdProcessBackend::prepare_embedded_config(&proc_dir)
                         .unwrap_or_else(|e| {
                             error!("failed to prepare embedded workerd config: {e}");
                             proc_dir.join("config.capnp")
                         });
-                    (cfg, Some(proc_dir))
+                    (cfg, proc_dir, true)
                 }
             };
 
@@ -167,8 +188,10 @@ mod imp {
                 config_capnp,
                 listen_addr,
                 token,
+                isolate_memory_mb,
                 logs.clone(),
-                owned_runtime_dir,
+                runtime_dir,
+                cleanup_on_drop,
             ));
 
             if let Err(e) = backend.start().await {
@@ -184,7 +207,6 @@ mod imp {
                 logs,
             );
 
-            // Spawn crash detection & automatic Resync supervisor
             let engine_for_sup = engine.clone();
             backend.spawn_supervisor(move || {
                 let eng = engine_for_sup.clone();
@@ -245,6 +267,13 @@ mod imp {
             _ctx: &TtrpcContext,
             req: api::StateRequest,
         ) -> TtrpcResult<api::StateResponse> {
+            if !req.exec_id.is_empty() {
+                return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                    ttrpc::Code::NOT_FOUND,
+                    "exec processes are not supported",
+                )));
+            }
+
             let mut resp = api::StateResponse::new();
             resp.id = req.id.clone();
             resp.pid = std::process::id();
@@ -261,11 +290,12 @@ mod imp {
                 .engine
                 .state_task(&req.id)
                 .await
-                .map_err(to_ttrpc_err)?;
+                .map_err(shim_err_to_ttrpc)?;
             let meta = self.containers.read().await;
             if let Some(m) = meta.get(&req.id) {
                 resp.bundle = m.bundle.clone();
                 resp.stdout = m.stdout.clone();
+                resp.stderr = m.stderr.clone();
                 resp.exited_at = m.exited_at.clone().into();
             }
             resp.status = match snap.status {
@@ -284,7 +314,7 @@ mod imp {
         ) -> TtrpcResult<api::CreateTaskResponse> {
             let bundle_dir = PathBuf::from(&req.bundle);
             let (is_sandbox, netns) =
-                inspect_oci_container_kind(&bundle_dir).map_err(to_ttrpc_err)?;
+                inspect_oci_container_kind(&bundle_dir).map_err(shim_err_to_ttrpc)?;
 
             if is_sandbox {
                 let (exit_tx, _rx) = watch::channel(None);
@@ -311,7 +341,12 @@ mod imp {
                             &m.options,
                             rootfs_dir.to_str().unwrap_or_default(),
                         )
-                        .map_err(to_ttrpc_err)?;
+                        .map_err(|e| {
+                            ttrpc::Error::RpcStatus(ttrpc::get_status(
+                                ttrpc::Code::INTERNAL,
+                                e.to_string(),
+                            ))
+                        })?;
                     }
                     mounted = true;
                 }
@@ -319,20 +354,23 @@ mod imp {
                 self.engine
                     .create_task(&req.id, bundle_dir)
                     .await
-                    .map_err(to_ttrpc_err)?;
+                    .map_err(shim_err_to_ttrpc)?;
 
-                if !req.stdout.is_empty() {
-                    self.engine
-                        .log_router()
-                        .attach_fifo(req.id.clone(), PathBuf::from(&req.stdout))
-                        .await;
-                }
+                self.engine
+                    .log_router()
+                    .attach_fifos(
+                        req.id.clone(),
+                        (!req.stdout.is_empty()).then(|| PathBuf::from(&req.stdout)),
+                        (!req.stderr.is_empty()).then(|| PathBuf::from(&req.stderr)),
+                    )
+                    .await;
 
                 self.containers.write().await.insert(
                     req.id.clone(),
                     ContainerMeta {
                         bundle: req.bundle.clone(),
                         stdout: req.stdout.clone(),
+                        stderr: req.stderr.clone(),
                         rootfs_mounted: mounted,
                         exited_at: None,
                     },
@@ -362,10 +400,7 @@ mod imp {
                     .engine
                     .task_bundle_spec(&req.id)
                     .await
-                    .map_err(to_ttrpc_err)?;
-                // Prefer the Pod Sandbox's real CNI NetNS path (`/var/run/netns/cni-...`)
-                // looked up via `io.kubernetes.cri.sandbox-id`, since our logical sandbox
-                // does not spawn a `/pause` process (so `/proc/<shim_pid>/ns/net` is Host NS).
+                    .map_err(shim_err_to_ttrpc)?;
                 let sandbox_netns = if let Some(sb_id) =
                     spec.annotations.get("io.kubernetes.cri.sandbox-id")
                 {
@@ -379,15 +414,16 @@ mod imp {
                 };
                 let effective_netns = sandbox_netns.or(spec.netns_path);
                 let listener = match effective_netns.as_deref() {
-                    Some(netns) if !netns.is_empty() => {
-                        Some(bind_in_pod_netns(Path::new(netns), spec.container_port).map_err(to_ttrpc_err)?)
-                    }
+                    Some(netns) if !netns.is_empty() => Some(
+                        bind_in_pod_netns(Path::new(netns), spec.container_port)
+                            .map_err(shim_err_to_ttrpc)?,
+                    ),
                     _ => None,
                 };
                 self.engine
                     .start_task(&req.id, listener)
                     .await
-                    .map_err(to_ttrpc_err)?;
+                    .map_err(shim_err_to_ttrpc)?;
             }
 
             let mut ev = TaskStart::new();
@@ -405,12 +441,18 @@ mod imp {
             _ctx: &TtrpcContext,
             req: api::DeleteRequest,
         ) -> TtrpcResult<api::DeleteResponse> {
+            if !req.exec_id.is_empty() {
+                return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                    ttrpc::Code::NOT_FOUND,
+                    "exec processes are not supported",
+                )));
+            }
+
             let exited_at = now_timestamp();
 
             let exit_status = if let Some(sb) = self.sandboxes.write().await.remove(&req.id) {
                 sb.exit_code.unwrap_or(0)
             } else {
-                // Ensure stopped before deleting
                 if let Ok(snap) = self.engine.state_task(&req.id).await
                     && snap.status == TaskStatus::Running
                 {
@@ -420,16 +462,22 @@ mod imp {
                     .engine
                     .delete_task(&req.id)
                     .await
-                    .map_err(to_ttrpc_err)?;
+                    .map_err(shim_err_to_ttrpc)?;
 
                 if let Some(meta) = self.containers.write().await.remove(&req.id)
                     && meta.rootfs_mounted
                 {
                     let rootfs_dir = PathBuf::from(&meta.bundle).join("rootfs");
-                    let _ = std::process::Command::new("umount")
-                        .arg("-l")
-                        .arg(&rootfs_dir)
-                        .status();
+                    if let Ok(c_path) = CString::new(rootfs_dir.to_string_lossy().as_bytes()) {
+                        let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
+                        if rc != 0 {
+                            warn!(
+                                task_id = %req.id,
+                                "umount2 rootfs failed: {}",
+                                std::io::Error::last_os_error()
+                            );
+                        }
+                    }
                 }
                 snap.exit_code.unwrap_or(0)
             };
@@ -477,7 +525,7 @@ mod imp {
                 self.engine
                     .kill_task(&req.id, exit_code)
                     .await
-                    .map_err(to_ttrpc_err)?;
+                    .map_err(shim_err_to_ttrpc)?;
                 if let Some(m) = self.containers.write().await.get_mut(&req.id) {
                     m.exited_at = Some(now.clone());
                 }
@@ -519,7 +567,10 @@ mod imp {
                         }
                     }
                 } else {
-                    self.engine.wait_task(&req.id).await.map_err(to_ttrpc_err)?
+                    self.engine
+                        .wait_task(&req.id)
+                        .await
+                        .map_err(shim_err_to_ttrpc)?
                 }
             };
 
@@ -546,7 +597,6 @@ mod imp {
             _ctx: &TtrpcContext,
             _req: api::ShutdownRequest,
         ) -> TtrpcResult<api::Empty> {
-            // Only exit the shared Shim daemon when NO sandboxes and NO worker tasks remain.
             let sb_empty = self.sandboxes.read().await.is_empty();
             let tasks_empty = self.engine.list_tasks().await.is_empty();
             if sb_empty && tasks_empty {

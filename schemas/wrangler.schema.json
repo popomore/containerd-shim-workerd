@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/popomore/containerd-shim-workerd/schemas/wrangler.schema.json",
+  "title": "containerd-shim-workerd Wrangler Configuration",
+  "description": "Subset of the standard Cloudflare wrangler.json specification supported by containerd-shim-workerd.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "main": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Entry ES Module path relative to the container WORKDIR (e.g. index.js or worker.mjs)."
+    },
+    "compatibility_date": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "description": "workerd runtime compatibility date (YYYY-MM-DD)."
+    },
+    "compatibility_flags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "vars": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["directory"],
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Static assets directory relative to WORKDIR."
+        },
+        "binding": {
+          "type": "string",
+          "minLength": 1,
+          "default": "ASSETS"
+        }
+      }
+    },
+    "r2_buckets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["binding"],
+        "properties": {
+          "binding": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bucket_name": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "memory_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3584
+        }
+      }
+    }
+  }
+}

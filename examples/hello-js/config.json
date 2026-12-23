@@ -1,10 +1,19 @@
 {
   "ociVersion": "1.0.2",
   "process": {
+    "user": {
+      "uid": 0,
+      "gid": 0
+    },
+    "cwd": "/app",
+    "args": [
+      "/app/index.js"
+    ],
     "env": [
       "APP_NAME=hello-js",
       "GREETING=Hello from shared workerd isolate",
-      "SECRET_TOKEN=s3cr3t-demo-value"
+      "SECRET_TOKEN=s3cr3t-demo-value",
+      "PORT=8080"
     ]
   },
   "root": {
@@ -20,7 +29,6 @@
   },
   "annotations": {
     "io.kubernetes.pod.name": "hello-js-0",
-    "io.kubernetes.pod.namespace": "default",
-    "workerd.shim/port": "8080"
+    "io.kubernetes.pod.namespace": "default"
   }
 }

@@ -1,0 +1,9 @@
+{
+  "$schema": "../../../schemas/wrangler.schema.json",
+  "name": "hello-js",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "limits": {
+    "memory_mb": 32
+  }
+}

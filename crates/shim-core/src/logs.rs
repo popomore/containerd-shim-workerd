@@ -25,12 +25,21 @@ struct RawShimLog {
     msg: String,
 }
 
+#[derive(Debug)]
+struct TaskFifos {
+    stdout: Option<mpsc::UnboundedSender<String>>,
+    stderr: Option<mpsc::UnboundedSender<String>>,
+}
+
 /// Demultiplexes structured logs emitted by shared `workerd` processes into
-/// per-task ring buffers and optional CRI stdout FIFO sinks (backing `kubectl logs`).
+/// per-task ring buffers and CRI `stdout`/`stderr` FIFO sinks (`kubectl logs`).
+///
+/// Writes raw lines without extra timestamp prefixes because containerd's CRI
+/// logger wraps each FIFO line with `<timestamp> stdout|stderr F <line>`.
 #[derive(Debug, Default, Clone)]
 pub struct LogRouter {
     buffers: Arc<RwLock<HashMap<String, VecDeque<LogEntry>>>>,
-    sinks: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    sinks: Arc<RwLock<HashMap<String, TaskFifos>>>,
 }
 
 impl LogRouter {
@@ -38,29 +47,26 @@ impl LogRouter {
         Self::default()
     }
 
-    /// Attaches a CRI stdout FIFO path for a task so logs are streamed to `kubectl logs`.
-    pub async fn attach_fifo(&self, task_id: String, fifo_path: PathBuf) {
-        if fifo_path.as_os_str().is_empty() {
-            return;
-        }
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        self.sinks.write().await.insert(task_id, tx);
+    /// Attaches containerd CRI `stdout` and `stderr` FIFO paths for a task.
+    pub async fn attach_fifos(
+        &self,
+        task_id: String,
+        stdout_path: Option<PathBuf>,
+        stderr_path: Option<PathBuf>,
+    ) {
+        let stdout = stdout_path
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(spawn_fifo_writer);
+        let stderr = stderr_path
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(spawn_fifo_writer);
 
-        tokio::spawn(async move {
-            let file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .open(&fifo_path)
-                .await;
-            let Ok(mut f) = file else {
-                return;
-            };
-            while let Some(line) = rx.recv().await {
-                if f.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                let _ = f.flush().await;
-            }
-        });
+        if stdout.is_some() || stderr.is_some() {
+            self.sinks
+                .write()
+                .await
+                .insert(task_id, TaskFifos { stdout, stderr });
+        }
     }
 
     /// Parses a single stdout line from `workerd`. If it is a structured shim log,
@@ -82,9 +88,17 @@ impl LogRouter {
     }
 
     pub async fn push(&self, entry: LogEntry) {
-        let formatted = format!("[{}] [{}] {}\n", entry.ts, entry.level, entry.msg);
-        if let Some(tx) = self.sinks.read().await.get(&entry.task_id) {
-            let _ = tx.send(formatted);
+        let raw_line = format!("{}\n", entry.msg);
+        if let Some(fifos) = self.sinks.read().await.get(&entry.task_id) {
+            let is_err = matches!(entry.level.as_str(), "error" | "warn");
+            let target = if is_err {
+                fifos.stderr.as_ref().or(fifos.stdout.as_ref())
+            } else {
+                fifos.stdout.as_ref()
+            };
+            if let Some(tx) = target {
+                let _ = tx.send(raw_line);
+            }
         }
 
         let mut guard = self.buffers.write().await;
@@ -104,8 +118,35 @@ impl LogRouter {
         q.iter().skip(skip).cloned().collect()
     }
 
+    /// Closes CRI `stdout`/`stderr` FIFO writers for a stopped task so containerd
+    /// observes EOF immediately during `StopContainer`, while keeping the in-memory
+    /// ring buffer until `remove_task`.
+    pub async fn close_fifos(&self, task_id: &str) {
+        self.sinks.write().await.remove(task_id);
+    }
+
     pub async fn remove_task(&self, task_id: &str) {
         self.sinks.write().await.remove(task_id);
         self.buffers.write().await.remove(task_id);
     }
+}
+
+fn spawn_fifo_writer(fifo_path: PathBuf) -> mpsc::UnboundedSender<String> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        let Ok(mut f) = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_path)
+            .await
+        else {
+            return;
+        };
+        while let Some(line) = rx.recv().await {
+            if f.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = f.flush().await;
+        }
+    });
+    tx
 }

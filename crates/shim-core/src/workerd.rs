@@ -11,6 +11,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -42,7 +44,8 @@ pub struct WorkerRegistration {
     pub modules: BTreeMap<String, String>,
     pub wasm_modules: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
-    pub allow_outbound: bool,
+    pub assets_binding: Option<String>,
+    pub r2_bindings: Vec<String>,
 }
 
 impl WorkerRegistration {
@@ -55,24 +58,23 @@ impl WorkerRegistration {
             modules: spec.modules.clone(),
             wasm_modules: spec.wasm_modules.clone(),
             env: spec.env.clone(),
-            allow_outbound: spec.allow_outbound,
+            assets_binding: spec.assets_binding.clone(),
+            r2_bindings: spec.r2_bindings.clone(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
 pub struct ForwardRequest {
     pub method: String,
     pub path_and_query: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
 }
 
-#[derive(Debug, Clone)]
 pub struct ForwardResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -94,6 +96,12 @@ pub trait WorkerdBackend: Send + Sync {
         task_id: &'a str,
         req: ForwardRequest,
     ) -> BoxFuture<'a, Result<ForwardResponse>>;
+
+    fn link_assets(&self, _task_id: &str, _assets_root: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    fn unlink_assets(&self, _task_id: &str) {}
 }
 
 /// Embedded static `config.capnp` and Host Dispatcher script compiled into the shim binary.
@@ -120,34 +128,37 @@ pub fn pick_free_local_addr() -> Result<String> {
 }
 
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
-/// and talks to the embedded Host Dispatcher over local HTTP.
+/// with native `AssetsService`, native `ClusterBucket` (`/workerd/r2.js`), and V8 per-isolate
+/// memory limits (`WORKERD_ISOLATE_MEMORY_MB`).
 pub struct WorkerdProcessBackend {
     listen_addr: String,
     base_url: String,
     control_token: String,
+    isolate_memory_mb: u64,
     client: reqwest::Client,
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
     config_capnp: PathBuf,
-    owned_runtime_dir: Option<PathBuf>,
+    runtime_dir: PathBuf,
+    cleanup_runtime_dir_on_drop: bool,
     logs: LogRouter,
 }
 
 impl Drop for WorkerdProcessBackend {
     fn drop(&mut self) {
-        if let Some(dir) = &self.owned_runtime_dir {
-            let _ = fs::remove_dir_all(dir);
+        if self.cleanup_runtime_dir_on_drop {
+            let _ = fs::remove_dir_all(&self.runtime_dir);
         }
     }
 }
 
 impl WorkerdProcessBackend {
-    /// Materializes the static embedded `config.capnp` and `dispatcher.js` into
-    /// `runtime_dir` (mode `0700` on Unix). No secrets are written to disk:
-    /// `SHIM_CONTROL_TOKEN` is passed via process environment and the socket
-    /// address via `--socket-addr http=<addr>`.
+    /// Materializes the static embedded `config.capnp`, `dispatcher.js`, and native
+    /// `assets/` + `r2-mounts/r2/` backing directories into `runtime_dir` (mode `0700`).
+    /// No secrets are written to disk.
     pub fn prepare_embedded_config(runtime_dir: &Path) -> Result<PathBuf> {
-        fs::create_dir_all(runtime_dir)?;
+        fs::create_dir_all(runtime_dir.join("assets"))?;
+        fs::create_dir_all(runtime_dir.join("r2-mounts/r2"))?;
         #[cfg(unix)]
         fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
 
@@ -158,55 +169,44 @@ impl WorkerdProcessBackend {
         Ok(config_path)
     }
 
-    pub fn new(
-        workerd_bin: PathBuf,
-        config_capnp: PathBuf,
-        listen_addr: String,
-        control_token: String,
-        logs: LogRouter,
-    ) -> Self {
-        Self::with_owned_runtime_dir(
-            workerd_bin,
-            config_capnp,
-            listen_addr,
-            control_token,
-            logs,
-            None,
-        )
-    }
-
     pub fn with_owned_runtime_dir(
         workerd_bin: PathBuf,
         config_capnp: PathBuf,
         listen_addr: String,
         control_token: String,
+        isolate_memory_mb: u64,
         logs: LogRouter,
-        owned_runtime_dir: Option<PathBuf>,
+        runtime_dir: PathBuf,
+        cleanup_runtime_dir_on_drop: bool,
     ) -> Self {
         Self {
             base_url: format!("http://{listen_addr}"),
             listen_addr,
             control_token,
+            isolate_memory_mb,
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
             child: Arc::new(RwLock::new(None)),
             workerd_bin,
             config_capnp,
-            owned_runtime_dir,
+            runtime_dir,
+            cleanup_runtime_dir_on_drop,
             logs,
         }
     }
 
     pub async fn start(&self) -> Result<()> {
         let mut cmd = Command::new(&self.workerd_bin);
-        cmd.arg("serve")
+        cmd.current_dir(&self.runtime_dir)
+            .arg("serve")
             .arg("--experimental")
             .arg("--socket-addr")
             .arg(format!("http={}", self.listen_addr))
             .arg(&self.config_capnp)
             .env("SHIM_CONTROL_TOKEN", &self.control_token)
+            .env("WORKERD_ISOLATE_MEMORY_MB", self.isolate_memory_mb.to_string())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -238,7 +238,6 @@ impl WorkerdProcessBackend {
 
         *self.child.write().await = Some(child);
 
-        // Wait briefly for workerd HTTP socket to come online
         for _ in 0..30 {
             if self.health().await.unwrap_or(false) {
                 return Ok(());
@@ -250,7 +249,6 @@ impl WorkerdProcessBackend {
         ))
     }
 
-    /// Checks whether the supervised `workerd` child has exited unexpectedly.
     pub async fn is_process_alive(&self) -> bool {
         let mut guard = self.child.write().await;
         let Some(child) = guard.as_mut() else {
@@ -269,8 +267,6 @@ impl WorkerdProcessBackend {
         }
     }
 
-    /// Spawns a background supervisor loop that monitors the `workerd` child process.
-    /// If `workerd` exits unexpectedly, it restarts it and invokes `on_restarted`.
     pub fn spawn_supervisor<F, Fut>(self: &Arc<Self>, on_restarted: F)
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -369,11 +365,12 @@ impl WorkerdBackend for WorkerdProcessBackend {
             let method = reqwest::Method::from_bytes(req.method.as_bytes())
                 .map_err(|e| ShimError::Backend(e.to_string()))?;
 
+            let req_stream = req.body.into_data_stream();
             let mut builder = self
                 .client
                 .request(method, url)
                 .header("x-workerd-task-id", task_id)
-                .body(req.body);
+                .body(reqwest::Body::wrap_stream(req_stream));
 
             for (k, v) in req.headers {
                 if !k.eq_ignore_ascii_case("host") {
@@ -396,23 +393,31 @@ impl WorkerdBackend for WorkerdProcessBackend {
                         .map(|val| (k.as_str().to_string(), val.to_string()))
                 })
                 .collect();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| ShimError::Backend(e.to_string()))?
-                .to_vec();
+            let body_stream = resp.bytes_stream().map_err(std::io::Error::other);
 
             Ok(ForwardResponse {
                 status,
                 headers,
-                body,
+                body: Body::from_stream(body_stream),
             })
         })
     }
+
+    fn link_assets(&self, task_id: &str, assets_root: &Path) -> Result<()> {
+        let link_path = self.runtime_dir.join("assets").join(task_id);
+        let _ = fs::remove_file(&link_path);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(assets_root, &link_path)?;
+        Ok(())
+    }
+
+    fn unlink_assets(&self, task_id: &str) {
+        let link_path = self.runtime_dir.join("assets").join(task_id);
+        let _ = fs::remove_file(&link_path);
+    }
 }
 
-/// In-memory mock backend for deterministic unit/E2E testing when the `workerd`
-/// binary is not available.
+/// In-memory mock backend for deterministic unit testing without the `workerd` binary.
 #[cfg(test)]
 #[derive(Clone)]
 pub struct InMemoryMockBackend {
@@ -429,7 +434,6 @@ impl InMemoryMockBackend {
         }
     }
 
-    /// Simulates a `workerd` process crash by wiping all in-memory Isolate registrations.
     pub async fn simulate_crash(&self) {
         self.workers.write().await.clear();
     }
@@ -494,7 +498,7 @@ impl WorkerdBackend for InMemoryMockBackend {
                 return Ok(ForwardResponse {
                     status: 503,
                     headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                    body: format!("worker not found for task {task_id}").into_bytes(),
+                    body: Body::from(format!("worker not found for task {task_id}")),
                 });
             };
 
@@ -502,7 +506,7 @@ impl WorkerdBackend for InMemoryMockBackend {
                 return Ok(ForwardResponse {
                     status: 200,
                     headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                    body: b"ok\n".to_vec(),
+                    body: Body::from("ok\n"),
                 });
             }
 
@@ -530,7 +534,7 @@ impl WorkerdBackend for InMemoryMockBackend {
             Ok(ForwardResponse {
                 status: 200,
                 headers: vec![("content-type".to_string(), "application/json".to_string())],
-                body: serde_json::to_vec(&payload)?,
+                body: Body::from(serde_json::to_vec(&payload)?),
             })
         })
     }
