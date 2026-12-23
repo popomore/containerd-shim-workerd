@@ -475,8 +475,7 @@ mod tests {
             "compatibility_date": "2026-10-29",
             "compatibility_flags": ["fetch_redirect_error"],
             "assets": { "directory": "assets", "binding": "ASSETS" },
-            "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "studio-blobs" }],
-            "limits": { "memory_mb": 128 }
+            "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "studio-blobs" }]
         }"#;
         let parsed =
             crate::bundle::parse_and_validate_wrangler_json(valid, Path::new("wrangler.json"))
@@ -485,10 +484,10 @@ mod tests {
         assert_eq!(parsed.r2_buckets.len(), 1);
         assert_eq!(parsed.r2_buckets[0].binding, "BLOBS");
 
-        // Invalid compatibility_date format & out-of-range memory_mb must fail JSON Schema validation
+        // Invalid compatibility_date format & missing required assets.directory must fail JSON Schema validation
         let invalid = r#"{
             "compatibility_date": "2026/10/29",
-            "limits": { "memory_mb": 99999 }
+            "assets": { "binding": "ASSETS" }
         }"#;
         let err =
             crate::bundle::parse_and_validate_wrangler_json(invalid, Path::new("wrangler.json"))

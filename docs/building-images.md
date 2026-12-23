@@ -20,7 +20,7 @@ app/
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/popomore/containerd-shim-workerd/main/schemas/wrangler.schema.json",
+  "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "hello-app",
   "main": "worker.mjs",
   "compatibility_date": "2026-01-01",
@@ -31,14 +31,13 @@ app/
   },
   "r2_buckets": [
     { "binding": "BLOBS", "bucket_name": "app-blobs" }
-  ],
-  "limits": {
-    "memory_mb": 64
-  }
+  ]
 }
 ```
 
 If `wrangler.json` is omitted, the shim resolves the entry module from standard OCI `ENTRYPOINT` / `CMD` (falling back to `index.js` or `worker.mjs`), defaults `compatibility_date` to `"2026-01-01"`, and reads the listen port from standard `PORT` env var (default `8080`).
+
+> **Resource limits**: Configure memory limits in your Kubernetes Pod spec (`resources.limits.memory`), not in `wrangler.json`. containerd passes the limit to the shim via OCI `linux.resources.memory.limit` (defaulting to 32 MiB when unset).
 
 ## 2. Writing the `Dockerfile`
 

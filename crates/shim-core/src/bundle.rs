@@ -38,8 +38,6 @@ pub struct WranglerConfig {
     pub assets: Option<WranglerAssets>,
     #[serde(default)]
     pub r2_buckets: Vec<WranglerR2Bucket>,
-    #[serde(default)]
-    pub limits: Option<WranglerLimits>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -58,12 +56,6 @@ pub struct WranglerR2Bucket {
     pub binding: String,
     #[serde(default)]
     pub bucket_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct WranglerLimits {
-    #[serde(default)]
-    pub memory_mb: Option<u64>,
 }
 
 /// Extracted Worker bundle ready to be registered in `workerd`.
@@ -244,7 +236,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(8080);
 
-    // Prefer OCI cgroup memory limit -> `wrangler.json` `limits.memory_mb` -> 32 MiB default.
+    // Use OCI cgroup memory limit (from Kubernetes `resources.limits.memory`), defaulting to 32 MiB when unset.
     let memory_limit_mb = spec
         .linux()
         .as_ref()
@@ -253,7 +245,6 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         .and_then(|m| m.limit())
         .filter(|&bytes| bytes > 0)
         .map(|bytes| ((bytes as u64) / (1024 * 1024)).max(1))
-        .or_else(|| wrangler.limits.as_ref().and_then(|l| l.memory_mb))
         .unwrap_or(32);
 
     let annotations: BTreeMap<String, String> = spec
