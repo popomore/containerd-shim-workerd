@@ -121,17 +121,11 @@ pub fn generate_random_token() -> Result<String> {
     Ok(hex)
 }
 
-/// Picks an ephemeral free loopback `127.0.0.1:<port>` address from the OS.
-pub fn pick_free_local_addr() -> Result<String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.to_string())
-}
-
 /// Configuration for spawning and supervising a shared `workerd` process.
 pub struct WorkerdProcessConfig {
     pub workerd_bin: PathBuf,
     pub config_capnp: PathBuf,
-    pub listen_addr: String,
+    pub socket_path: PathBuf,
     pub control_token: String,
     pub isolate_memory_mb: u64,
     pub logs: LogRouter,
@@ -140,10 +134,11 @@ pub struct WorkerdProcessConfig {
 }
 
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
-/// with native `AssetsService`, native `ClusterBucket` (`/workerd/r2.js`), and V8 per-isolate
+/// over a local Unix Domain Socket (`workerd.sock`) with native `AssetsService`, native
+/// `ClusterBucket` (`/workerd/r2.js`), `globalOutbound` (`outbound.sock`), and V8 per-isolate
 /// memory limits (`WORKERD_ISOLATE_MEMORY_MB`).
 pub struct WorkerdProcessBackend {
-    listen_addr: String,
+    socket_path: PathBuf,
     base_url: String,
     control_token: String,
     isolate_memory_mb: u64,
@@ -182,15 +177,17 @@ impl WorkerdProcessBackend {
     }
 
     pub fn new(cfg: WorkerdProcessConfig) -> Self {
+        let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        #[cfg(unix)]
+        {
+            client_builder = client_builder.unix_socket(cfg.socket_path.clone());
+        }
         Self {
-            base_url: format!("http://{}", cfg.listen_addr),
-            listen_addr: cfg.listen_addr,
+            base_url: "http://workerd.local".to_string(),
+            socket_path: cfg.socket_path,
             control_token: cfg.control_token,
             isolate_memory_mb: cfg.isolate_memory_mb,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("reqwest client"),
+            client: client_builder.build().expect("reqwest client"),
             child: Arc::new(RwLock::new(None)),
             workerd_bin: cfg.workerd_bin,
             config_capnp: cfg.config_capnp,
@@ -201,12 +198,13 @@ impl WorkerdProcessBackend {
     }
 
     pub async fn start(&self) -> Result<()> {
+        let _ = fs::remove_file(&self.socket_path);
         let mut cmd = Command::new(&self.workerd_bin);
         cmd.current_dir(&self.runtime_dir)
             .arg("serve")
             .arg("--experimental")
             .arg("--socket-addr")
-            .arg(format!("http={}", self.listen_addr))
+            .arg(format!("http=unix:{}", self.socket_path.display()))
             .arg(&self.config_capnp)
             .env("SHIM_CONTROL_TOKEN", &self.control_token)
             .env(

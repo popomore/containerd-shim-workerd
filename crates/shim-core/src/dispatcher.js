@@ -88,6 +88,28 @@ export class AssetProxy extends WorkerEntrypoint {
 }
 
 /**
+ * Per-Pod `globalOutbound` proxy forwarding dynamic Worker `fetch()` calls to the
+ * Rust Shim's `outbound.sock` Unix socket so DNS resolution and TCP dialing run
+ * inside the Pod's CNI Network Namespace (preserving CoreDNS & NetworkPolicy).
+ */
+export class OutboundProxy extends WorkerEntrypoint {
+  async fetch(request) {
+    const taskId = this.ctx.props?.taskId;
+    if (!taskId) return new Response("outbound unavailable", { status: 503 });
+    const headers = new Headers(request.headers);
+    headers.set("x-workerd-task-id", taskId);
+    headers.set("x-workerd-target-url", request.url);
+    const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    const proxyReq = new Request("http://shim-outbound/", {
+      method: request.method,
+      headers,
+      body: hasBody ? request.body : undefined,
+    });
+    return this.env.SHIM_OUTBOUND.fetch(proxyReq);
+  }
+}
+
+/**
  * Tail Worker attached to each dynamic Pod Isolate to capture `console.*`
  * output and uncaught exceptions into the Pod's `kubectl logs` stream.
  */
@@ -225,6 +247,9 @@ export default {
       };
       if (ctx?.exports?.PodTailWorker) {
         workerConfig.tails = [ctx.exports.PodTailWorker({ props: { taskId } })];
+      }
+      if (ctx?.exports?.OutboundProxy) {
+        workerConfig.globalOutbound = ctx.exports.OutboundProxy({ props: { taskId } });
       }
       return workerConfig;
     });

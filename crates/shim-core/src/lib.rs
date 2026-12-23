@@ -1,6 +1,7 @@
 pub mod bundle;
 pub mod error;
 pub mod logs;
+pub mod outbound;
 pub mod proxy;
 pub mod task;
 pub mod workerd;
@@ -275,6 +276,14 @@ impl SharedShimEngine {
         self.logs.clone()
     }
 
+    pub fn task_store(&self) -> TaskStore {
+        self.tasks.clone()
+    }
+
+    pub async fn set_task_netns(&self, id: &str, netns_path: Option<String>) {
+        self.tasks.set_netns_path(id, netns_path).await;
+    }
+
     pub async fn task_bundle_meta(&self, id: &str) -> Result<TaskBundleMeta> {
         let guard = self.tasks.read_map().await;
         guard
@@ -463,6 +472,8 @@ mod tests {
         let capnp = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
         assert!(capnp.contains("bundled = \"/workerd/r2.js\""));
+        assert!(capnp.contains("unix:workerd.sock"));
+        assert!(capnp.contains("unix:outbound.sock"));
         assert!(
             !capnp.contains(&token),
             "control token must not be written to disk"
@@ -476,7 +487,7 @@ mod tests {
                 crate::workerd::WorkerdProcessBackend::new(crate::workerd::WorkerdProcessConfig {
                     workerd_bin: PathBuf::from("workerd"),
                     config_capnp: cfg_path,
-                    listen_addr: "127.0.0.1:19999".to_string(),
+                    socket_path: dir.join("workerd.sock"),
                     control_token: token,
                     isolate_memory_mb: 128,
                     logs: LogRouter::new(),
@@ -487,6 +498,30 @@ mod tests {
         assert!(
             !dir.exists(),
             "owned runtime dir should be cleaned up on drop"
+        );
+    }
+
+    #[test]
+    fn resolv_conf_and_dns_candidates_follow_k8s_ndots() {
+        let conf = crate::outbound::parse_resolv_conf(
+            "# k8s resolv.conf\nnameserver 10.245.0.10\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n",
+        );
+        assert_eq!(
+            conf.nameservers,
+            vec!["10.245.0.10".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(conf.ndots, 5);
+        let cands = crate::outbound::build_dns_candidates("schevia", &conf);
+        assert_eq!(cands[0], "schevia.default.svc.cluster.local");
+        assert_eq!(cands.last().map(String::as_str), Some("schevia"));
+
+        let fqdn = crate::outbound::build_dns_candidates(
+            "schevia.homelab-schevia.svc.cluster.local",
+            &conf,
+        );
+        assert_eq!(
+            fqdn[0],
+            "schevia.homelab-schevia.svc.cluster.local.default.svc.cluster.local"
         );
     }
 

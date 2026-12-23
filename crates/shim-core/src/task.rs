@@ -148,6 +148,19 @@ impl TaskStore {
         self.inner.read().await
     }
 
+    pub async fn get_network_context(&self, id: &str) -> Option<(Option<String>, Option<PathBuf>)> {
+        let guard = self.inner.read().await;
+        guard
+            .get(id)
+            .map(|r| (r.meta.netns_path.clone(), r.meta.resolv_conf_path.clone()))
+    }
+
+    pub async fn set_netns_path(&self, id: &str, netns_path: Option<String>) {
+        if let Some(rec) = self.inner.write().await.get_mut(id) {
+            rec.meta.netns_path = netns_path;
+        }
+    }
+
     /// Blocks until the task transitions to `Stopped` and returns its exit code.
     pub async fn wait(&self, id: &str) -> Result<u32> {
         let mut rx = {

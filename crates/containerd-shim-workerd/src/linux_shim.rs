@@ -155,13 +155,6 @@ mod imp {
         async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T {
             let workerd_bin = std::env::var("WORKERD_BIN")
                 .unwrap_or_else(|_| "/usr/local/bin/workerd".to_string());
-            let listen_addr = match std::env::var("WORKERD_ADDR") {
-                Ok(addr) if !addr.is_empty() => addr,
-                _ => shim_core::workerd::pick_free_local_addr().unwrap_or_else(|e| {
-                    error!("failed to allocate ephemeral port for workerd: {e}");
-                    "127.0.0.1:18787".to_string()
-                }),
-            };
             let isolate_memory_mb = std::env::var("WORKERD_ISOLATE_MEMORY_MB")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -200,21 +193,20 @@ mod imp {
                 }
             };
 
+            let socket_path = runtime_dir.join("workerd.sock");
+            let outbound_socket_path = runtime_dir.join("outbound.sock");
+
             let logs = LogRouter::new();
             let backend = Arc::new(WorkerdProcessBackend::new(WorkerdProcessConfig {
                 workerd_bin: PathBuf::from(workerd_bin),
                 config_capnp,
-                listen_addr,
+                socket_path,
                 control_token: token,
                 isolate_memory_mb,
                 logs: logs.clone(),
                 runtime_dir,
                 cleanup_runtime_dir_on_drop: cleanup_on_drop,
             }));
-
-            if let Err(e) = backend.start().await {
-                error!("failed to start supervised workerd process: {e}");
-            }
 
             let engine = SharedShimEngine::new(
                 EngineConfig {
@@ -224,6 +216,17 @@ mod imp {
                 backend.clone(),
                 logs,
             );
+
+            if let Err(e) =
+                shim_core::outbound::spawn_outbound_proxy(outbound_socket_path, engine.task_store())
+                    .await
+            {
+                error!("failed to start Pod outbound proxy on unix socket: {e}");
+            }
+
+            if let Err(e) = backend.start().await {
+                error!("failed to start supervised workerd process: {e}");
+            }
 
             let publisher = Arc::new(publisher);
             let engine_for_sup = engine.clone();
@@ -475,6 +478,9 @@ mod imp {
                         None
                     };
                 let effective_netns = sandbox_netns.or(meta.netns_path);
+                self.engine
+                    .set_task_netns(&req.id, effective_netns.clone())
+                    .await;
                 let listener = match effective_netns.as_deref() {
                     Some(netns) if !netns.is_empty() => Some(
                         bind_in_pod_netns(Path::new(netns), meta.container_port)
