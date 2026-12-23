@@ -146,6 +146,10 @@ mod imp {
                 std::env::var("WORKERD_RUNTIME_DIR")
                     .unwrap_or_else(|_| "/run/containerd-shim-workerd".to_string()),
             );
+            let r2_state_dir = PathBuf::from(
+                std::env::var("WORKERD_R2_DIR")
+                    .unwrap_or_else(|_| "/var/lib/containerd-shim-workerd".to_string()),
+            );
             let proc_dir = base_dir.join(format!("pid-{}", std::process::id()));
 
             let (config_capnp, runtime_dir, cleanup_on_drop) = match std::env::var("WORKERD_CONFIG")
@@ -156,11 +160,14 @@ mod imp {
                     (p, dir, false)
                 }
                 _ => {
-                    let cfg = WorkerdProcessBackend::prepare_embedded_config(&proc_dir)
-                        .unwrap_or_else(|e| {
-                            error!("failed to prepare embedded workerd config: {e}");
-                            proc_dir.join("config.capnp")
-                        });
+                    let cfg = WorkerdProcessBackend::prepare_embedded_config(
+                        &proc_dir,
+                        Some(&r2_state_dir),
+                    )
+                    .unwrap_or_else(|e| {
+                        error!("failed to prepare embedded workerd config: {e}");
+                        proc_dir.join("config.capnp")
+                    });
                     (cfg, proc_dir, true)
                 }
             };
@@ -173,7 +180,7 @@ mod imp {
                 workerd_bin: PathBuf::from(workerd_bin),
                 config_capnp,
                 socket_path,
-                control_token: token,
+                control_token: token.clone(),
                 isolate_memory_mb,
                 logs: logs.clone(),
                 runtime_dir,
@@ -193,6 +200,7 @@ mod imp {
                 outbound_socket_path,
                 engine.task_store(),
                 engine.outbound_pools(),
+                token,
             )
             .await
             {

@@ -30,9 +30,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri, header};
-use axum::routing::any;
+use axum::routing::{any, get};
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_resolver::net::runtime::{RuntimeProvider, TokioHandle, TokioTime};
@@ -431,23 +431,31 @@ impl OutboundPoolRegistry {
 struct OutboundState {
     tasks: TaskStore,
     pools: OutboundPoolRegistry,
+    control_token: String,
 }
 
-/// Spawns the Pod-aware outbound HTTP/HTTPS/WebSocket proxy on `socket_path` (mode `0600`).
+/// Spawns the Pod-aware outbound HTTP/HTTPS/WebSocket proxy and internal lazy-bundle
+/// loader endpoint on `socket_path` (mode `0600`).
 #[cfg(unix)]
 pub async fn spawn_outbound_proxy(
     socket_path: PathBuf,
     tasks: TaskStore,
     pools: OutboundPoolRegistry,
+    control_token: String,
 ) -> Result<()> {
     let _ = fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
 
     let app = Router::new()
+        .route("/_shim/bundle/{task_id}", get(bundle_handler))
         .route("/", any(outbound_handler))
         .route("/{*path}", any(outbound_handler))
-        .with_state(OutboundState { tasks, pools });
+        .with_state(OutboundState {
+            tasks,
+            pools,
+            control_token,
+        });
 
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
@@ -455,6 +463,49 @@ pub async fn spawn_outbound_proxy(
         }
     });
     Ok(())
+}
+
+#[allow(dead_code)]
+async fn bundle_handler(
+    State(state): State<OutboundState>,
+    AxumPath(task_id): AxumPath<String>,
+    req: Request<Body>,
+) -> Response<Body> {
+    // Reject requests routed through user `OutboundProxy` (which always sets `x-workerd-target-url`).
+    if req.headers().contains_key("x-workerd-target-url") {
+        return text_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let expected = format!("Bearer {}", state.control_token);
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if state.control_token.is_empty() || provided != expected {
+        return text_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    let Some(bundle_path) = state.tasks.get_bundle_path(&task_id).await else {
+        return text_response(StatusCode::NOT_FOUND, "task bundle not found");
+    };
+
+    match crate::bundle::load_oci_bundle(&bundle_path) {
+        Ok(spec) => {
+            let payload = serde_json::json!({
+                "modules": spec.modules,
+                "wasmModules": spec.wasm_modules,
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap_or_default()))
+                .unwrap()
+        }
+        Err(e) => text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("bundle load error: {e}"),
+        ),
+    }
 }
 
 fn is_hop_by_hop(name: &str, preserve_upgrade: bool) -> bool {

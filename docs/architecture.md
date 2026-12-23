@@ -14,30 +14,32 @@ flowchart TB
 
     subgraph ShimCore["Rust Shared Shim (shim-core)"]
         TaskMgr["Task State Machine\n(Logical Lifecycle & Events)"]
-        BundleLoader["OCI Bundle Loader\n(JS/Wasm + ConfigMap/Secret)"]
-        NetProxy["Pod Sandbox Network Proxy\n(setns into Pod CNI NetNS)"]
-        LogRouter["Log Multiplexer\n(CRI stdout FIFO per container)"]
-        PoolSup["Workerd Process Supervisor\n(Health & Crash Recovery)"]
+        BundleLoader["OCI & wrangler.json(c) Loader\n(Lazy On-Demand Module Fetch)"]
+        NetFactory["RAII Pod NetNS Socket Factory\n(setns + Drop Host Restore)"]
+        NetProxy["Inbound HTTP/WS Proxy & Pooled Outbound\n(hickory-resolver + hyper-util H1/H2)"]
+        LogRouter["Log Multiplexer\n(PodTailWorker -> CRI stdout/stderr FIFOs)"]
+        PoolSup["Workerd Process Supervisor\n(UDS IPC & Crash Recovery)"]
     end
 
     WorkerdShim --> TaskMgr
     TaskMgr --> BundleLoader
     TaskMgr --> NetProxy
+    NetProxy --> NetFactory
     TaskMgr --> PoolSup
     PoolSup --> LogRouter
 
     subgraph WorkerdProc["Vanilla workerd (--experimental)"]
-        HostWorker["Host Dispatcher Worker\n(env.LOADER / workerLoader binding)"]
+        HostWorker["Host Dispatcher Worker\n(workerLoader + AssetsService + ClusterBucket R2)"]
         I1["Isolate: Pod A (JS)"]
-        I2["Isolate: Pod B (JS)"]
+        I2["Isolate: Pod B (JS/WS)"]
         I3["Isolate: Pod C (Wasm)"]
-        HostWorker -->|"env.LOADER.get(id)"| I1
-        HostWorker -->|"env.LOADER.get(id)"| I2
-        HostWorker -->|"env.LOADER.get(id)"| I3
+        HostWorker -->|"env.LOADER.get(id, async)"| I1
+        HostWorker -->|"env.LOADER.get(id, async)"| I2
+        HostWorker -->|"env.LOADER.get(id, async)"| I3
     end
 
-    PoolSup -->|"Control Plane HTTP\n(register / evict / health)"| HostWorker
-    NetProxy -->|"Data Plane HTTP\n(X-Workerd-Task-Id)"| HostWorker
+    PoolSup -->|"unix:workerd.sock\n(Control & Data Plane)"| HostWorker
+    HostWorker -->|"unix:outbound.sock\n(globalOutbound & Lazy Bundle)"| NetProxy
     HostWorker -->|"Structured JSON Logs"| LogRouter
 ```
 
@@ -47,14 +49,15 @@ flowchart TB
    - In `Shim::start_shim`, a constant grouping ID ensures all Pods scheduled under `runtimeClassName: workerd` connect to a single `containerd-shim-workerd-v1` process over a shared TTRPC Unix socket.
    - Planned evolution: migrate to containerd 2.0 **Sandbox API** to separate the lightweight `containerd-shim-workerd-v1` CLI from a long-lived `workerd-manager` daemon (inspired by `containerd/runwasi` Shared Mode and `kuasar`).
 
-2. **Native Pod IP & CNI Networking Without `/pause` Processes**:
-   - When containerd creates a Pod Sandbox (`io.kubernetes.cri.container-type = "sandbox"`), the shim records the CNI-provisioned network namespace path (`/var/run/netns/cni-...`) keyed by `sandbox_id` without spawning a `/pause` OS process.
-   - When the app container starts, the shim looks up the Pod's CNI NetNS via `io.kubernetes.cri.sandbox-id`, enters it briefly on a dedicated short-lived OS thread (`setns(CLONE_NEWNET)`), binds `0.0.0.0:<containerPort>`, and hands the `TcpListener` fd back to the host Tokio runtime.
-   - This preserves full Kubernetes `PodIP`, `ClusterIP Service`, CoreDNS, Ingress, and Kubelet HTTP `readinessProbe` / `livenessProbe` compatibility.
+2. **Native Pod IP, Pooled Outbound & CNI Networking Without `/pause` Processes**:
+   - A dedicated RAII socket-factory thread (`netns.rs`) enters a Pod's CNI Network Namespace (`CLONE_NEWNET`) only for the microsecond `socket()` / `bind()` syscall and strictly restores the host NetNS via a `Drop` guard before handing non-blocking file descriptors to Tokio's async reactor.
+   - **Inbound**: Per-Pod `TcpListener`s bound inside each Pod's CNI NetNS stream HTTP and WebSocket (`101 Upgrade`) traffic over `unix:workerd.sock` (zero host TCP ports exposed).
+   - **Outbound**: `workerd`'s `globalOutbound` routes Isolate egress over `unix:outbound.sock` to per-Pod `hickory-resolver` instances (parsing OCI `/etc/resolv.conf` + `/etc/hosts`) and per-Pod `hyper-util` HTTP/1.1 Keep-Alive & ALPN HTTP/2 connection pools dialing inside the Pod's CNI NetNS.
 
-3. **Unmodified `workerd` + Embedded Dynamic Worker Loader**:
-   - The shim embeds its internal Host Dispatcher (`crates/shim-core/src/dispatcher.js`) via `include_str!` and generates `config.capnp` dynamically at startup under `/run/containerd-shim-workerd/` (mode `0700`) with a per-boot random 256-bit Bearer token.
-   - It then supervises `workerd serve --experimental <runtime_dir>/config.capnp` with the `workerLoader` binding (`env.LOADER`), exposing local control-plane endpoints (`PUT /_shim/workers/{id}`, `DELETE /_shim/workers/{id}`, `GET /_shim/health`).
+3. **Unmodified `workerd` + Lazy On-Demand Loader & Persistent R2**:
+   - The shim embeds its internal Host Dispatcher (`crates/shim-core/src/dispatcher.js`) and `config.capnp`, materializing runtime sockets under `/run/containerd-shim-workerd/pid-<pid>/` (mode `0700`) with a per-boot 256-bit Bearer token passed via environment variable (never written to disk).
+   - JS/Wasm modules are loaded **lazily on first request** (or after V8 Isolate LRU eviction) via `env.LOADER.get(key, async () => ...)` from the mounted OCI `rootfs`, so neither Rust nor the Dispatcher V8 Heap retains duplicate source strings.
+   - Static assets use `workerd`'s native `AssetsService`, and `r2_buckets` use `workerd`'s native `ClusterBucket` (`/workerd/r2.js`) backed by persistent `/var/lib/containerd-shim-workerd` (`WORKERD_R2_DIR`) and scoped by `<k8s_namespace>/<bucket_name>` across Pod restarts and rollouts.
 
 4. **Crash Detection & Recovery**:
    - A background supervisor polls the `workerd` child process. On unexpected exit, it supports two policies:

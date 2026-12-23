@@ -19,7 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-use crate::bundle::WorkerBundleSpec;
+use crate::bundle::{R2BucketBinding, WorkerBundleSpec};
 use crate::error::{Result, ShimError};
 #[cfg(test)]
 use crate::logs::LogEntry;
@@ -41,25 +41,32 @@ pub struct WorkerRegistration {
     pub main_module: String,
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub modules: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wasm_modules: BTreeMap<String, String>,
+    #[serde(default)]
+    pub wasm_count: usize,
     pub env: BTreeMap<String, serde_json::Value>,
     pub assets_binding: Option<String>,
-    pub r2_bindings: Vec<String>,
+    pub r2_buckets: Vec<R2BucketBinding>,
 }
 
 impl WorkerRegistration {
+    /// Builds a lightweight control-plane registration without embedding multi-MB JS/Wasm
+    /// module strings; `dispatcher.js` loads module contents on-demand via `GET /_shim/bundle/{id}`.
     pub fn from_spec(spec: &WorkerBundleSpec, generation: u64) -> Self {
         Self {
             generation,
             main_module: spec.main_module.clone(),
             compatibility_date: spec.compatibility_date.clone(),
             compatibility_flags: spec.compatibility_flags.clone(),
-            modules: spec.modules.clone(),
-            wasm_modules: spec.wasm_modules.clone(),
+            modules: BTreeMap::new(),
+            wasm_modules: BTreeMap::new(),
+            wasm_count: spec.wasm_modules.len(),
             env: spec.env.clone(),
             assets_binding: spec.assets_binding.clone(),
-            r2_bindings: spec.r2_bindings.clone(),
+            r2_buckets: spec.r2_buckets.clone(),
         }
     }
 }
@@ -148,7 +155,8 @@ pub struct WorkerdProcessBackend {
     base_url: String,
     control_token: String,
     isolate_memory_mb: u64,
-    client: reqwest::Client,
+    control_client: reqwest::Client,
+    data_client: reqwest::Client,
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
     config_capnp: PathBuf,
@@ -167,13 +175,35 @@ impl Drop for WorkerdProcessBackend {
 
 impl WorkerdProcessBackend {
     /// Materializes the static embedded `config.capnp`, `dispatcher.js`, and native
-    /// `assets/` + `r2-mounts/r2/` backing directories into `runtime_dir` (mode `0700`).
-    /// No secrets are written to disk.
-    pub fn prepare_embedded_config(runtime_dir: &Path) -> Result<PathBuf> {
+    /// `assets/` + `r2-mounts/` directories into `runtime_dir` (mode `0700`).
+    ///
+    /// When `r2_state_dir` is provided (e.g. `/var/lib/containerd-shim-workerd`), `r2-mounts`
+    /// is symlinked to that persistent directory so R2 data does not live on `/run` tmpfs
+    /// and survives shim restarts and node reboots.
+    pub fn prepare_embedded_config(
+        runtime_dir: &Path,
+        r2_state_dir: Option<&Path>,
+    ) -> Result<PathBuf> {
         fs::create_dir_all(runtime_dir.join("assets"))?;
-        fs::create_dir_all(runtime_dir.join("r2-mounts/r2"))?;
         #[cfg(unix)]
         fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
+
+        let r2_mounts_link = runtime_dir.join("r2-mounts");
+        if let Some(persistent_r2) = r2_state_dir {
+            fs::create_dir_all(persistent_r2.join("r2"))?;
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(persistent_r2, fs::Permissions::from_mode(0o700));
+                let _ = fs::remove_file(&r2_mounts_link);
+                if !r2_mounts_link.exists() {
+                    std::os::unix::fs::symlink(persistent_r2, &r2_mounts_link)?;
+                }
+            }
+            #[cfg(not(unix))]
+            fs::create_dir_all(r2_mounts_link.join("r2"))?;
+        } else {
+            fs::create_dir_all(r2_mounts_link.join("r2"))?;
+        }
 
         fs::write(runtime_dir.join("dispatcher.js"), EMBEDDED_DISPATCHER_JS)?;
         let config_path = runtime_dir.join("config.capnp");
@@ -183,17 +213,26 @@ impl WorkerdProcessBackend {
     }
 
     pub fn new(cfg: WorkerdProcessConfig) -> Self {
-        let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        let mut ctrl_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
+        // Data-plane client: never auto-follow 3xx redirects (return Location directly to caller)
+        // and do not impose a 30s total body timeout so SSE / streaming responses run uninterrupted.
+        let mut data_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none());
         #[cfg(unix)]
         {
-            client_builder = client_builder.unix_socket(cfg.socket_path.clone());
+            ctrl_builder = ctrl_builder.unix_socket(cfg.socket_path.clone());
+            data_builder = data_builder.unix_socket(cfg.socket_path.clone());
         }
         Self {
             base_url: "http://workerd.local".to_string(),
             socket_path: cfg.socket_path,
             control_token: cfg.control_token,
             isolate_memory_mb: cfg.isolate_memory_mb,
-            client: client_builder.build().expect("reqwest client"),
+            control_client: ctrl_builder.build().expect("control reqwest client"),
+            data_client: data_builder.build().expect("data reqwest client"),
             child: Arc::new(RwLock::new(None)),
             workerd_bin: cfg.workerd_bin,
             config_capnp: cfg.config_capnp,
@@ -313,7 +352,7 @@ impl WorkerdBackend for WorkerdProcessBackend {
         Box::pin(async move {
             let url = format!("{}/_shim/workers/{task_id}", self.base_url);
             let resp = self
-                .client
+                .control_client
                 .put(url)
                 .bearer_auth(&self.control_token)
                 .json(&reg)
@@ -335,7 +374,7 @@ impl WorkerdBackend for WorkerdProcessBackend {
         Box::pin(async move {
             let url = format!("{}/_shim/workers/{task_id}", self.base_url);
             let resp = self
-                .client
+                .control_client
                 .delete(url)
                 .bearer_auth(&self.control_token)
                 .send()
@@ -356,7 +395,7 @@ impl WorkerdBackend for WorkerdProcessBackend {
         Box::pin(async move {
             let url = format!("{}/_shim/health", self.base_url);
             let resp = self
-                .client
+                .control_client
                 .get(url)
                 .bearer_auth(&self.control_token)
                 .send()
@@ -377,7 +416,7 @@ impl WorkerdBackend for WorkerdProcessBackend {
 
             let req_stream = req.body.into_data_stream();
             let mut builder = self
-                .client
+                .data_client
                 .request(method, url)
                 .header("x-workerd-task-id", task_id)
                 .body(reqwest::Body::wrap_stream(req_stream));
@@ -530,7 +569,7 @@ impl WorkerdBackend for InMemoryMockBackend {
                 "app": reg.env.get("APP_NAME").and_then(|v| v.as_str()).unwrap_or_default(),
                 "greeting": reg.env.get("GREETING").and_then(|v| v.as_str()).unwrap_or_default(),
                 "hasSecret": reg.env.contains_key("SECRET_TOKEN"),
-                "wasmCount": reg.wasm_modules.len(),
+                "wasmCount": reg.wasm_count,
             });
 
             self.logs

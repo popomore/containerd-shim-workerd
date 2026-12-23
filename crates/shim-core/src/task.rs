@@ -155,6 +155,11 @@ impl TaskStore {
         self.inner.read().await
     }
 
+    pub async fn get_bundle_path(&self, id: &str) -> Option<PathBuf> {
+        let guard = self.inner.read().await;
+        guard.get(id).map(|r| r.bundle_path.clone())
+    }
+
     pub async fn get_network_context(&self, id: &str) -> Option<TaskNetworkContext> {
         let guard = self.inner.read().await;
         guard.get(id).map(|r| TaskNetworkContext {

@@ -66,7 +66,7 @@ export class AssetProxy extends WorkerEntrypoint {
     }
 
     const encodedTaskId = encodeURIComponent(taskId);
-    const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
+    const pathname = url.pathname.endsWith("/") ? `${url.pathname}index.html` : url.pathname;
     const targetUrl = new URL(`http://assets/${encodedTaskId}${pathname}${url.search}`);
 
     let normalizedDecoded;
@@ -128,11 +128,13 @@ export class PodTailWorker extends WorkerEntrypoint {
 
 /**
  * Thin key-prefixed R2Bucket proxy delegating to workerd's native `ClusterBucket`
- * + bundled `/workerd/r2.js` implementation.
+ * + bundled `/workerd/r2.js` implementation, isolated by a stable `<namespace>/<bucket>`
+ * scope that persists across Pod restarts and rolling updates.
  */
 export class R2Proxy extends WorkerEntrypoint {
   #prefix() {
-    const { taskId, binding } = this.ctx.props || {};
+    const { scope, taskId, binding } = this.ctx.props || {};
+    if (scope) return `${scope}/`;
     return `${taskId}/${binding}/`;
   }
 
@@ -223,21 +225,44 @@ export default {
     }
 
     const cacheKey = `${taskId}:g${spec.generation}`;
-    const worker = env.LOADER.get(cacheKey, () => {
+    const worker = env.LOADER.get(cacheKey, async () => {
+      // Load JS & Wasm modules lazily from the Rust Shim over `unix:outbound.sock`
+      // only on cold start (or after LRU Isolate eviction) so neither Rust nor
+      // `dispatcher.js` keeps duplicate multi-MB source strings in memory.
+      let payload = spec;
+      if (!payload.modules || Object.keys(payload.modules).length === 0) {
+        const bundleResp = await env.SHIM_OUTBOUND.fetch(
+          `http://shim-outbound/_shim/bundle/${encodeURIComponent(taskId)}`,
+          {
+            headers: {
+              authorization: `Bearer ${env.SHIM_CONTROL_TOKEN || ""}`,
+            },
+          }
+        );
+        if (!bundleResp.ok) {
+          throw new Error(
+            `failed to lazy-load bundle for ${taskId}: HTTP ${bundleResp.status}`
+          );
+        }
+        payload = await bundleResp.json();
+      }
+
       const workerEnv = { ...(spec.env || {}) };
       if (spec.assetsBinding && ctx?.exports?.AssetProxy) {
         workerEnv[spec.assetsBinding] = ctx.exports.AssetProxy({ props: { taskId } });
       }
-      if (Array.isArray(spec.r2Bindings) && ctx?.exports?.R2Proxy) {
-        for (const binding of spec.r2Bindings) {
-          workerEnv[binding] = ctx.exports.R2Proxy({ props: { taskId, binding } });
+      if (Array.isArray(spec.r2Buckets) && ctx?.exports?.R2Proxy) {
+        for (const item of spec.r2Buckets) {
+          workerEnv[item.binding] = ctx.exports.R2Proxy({
+            props: { taskId, binding: item.binding, scope: item.scope },
+          });
         }
       }
       const workerConfig = {
         compatibilityDate: spec.compatibilityDate || "2026-01-01",
         compatibilityFlags: spec.compatibilityFlags || [],
         mainModule: spec.mainModule || "index.js",
-        modules: buildModules(spec),
+        modules: buildModules(payload),
         env: workerEnv,
       };
       if (ctx?.exports?.PodTailWorker) {

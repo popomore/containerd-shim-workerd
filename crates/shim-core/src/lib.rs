@@ -476,8 +476,11 @@ mod tests {
         assert_eq!(token.len(), 64);
 
         let dir = std::env::temp_dir().join(format!("workerd-shim-test-{}", std::process::id()));
+        let r2_dir =
+            std::env::temp_dir().join(format!("workerd-shim-r2-test-{}", std::process::id()));
         let cfg_path =
-            crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir).unwrap();
+            crate::workerd::WorkerdProcessBackend::prepare_embedded_config(&dir, Some(&r2_dir))
+                .unwrap();
 
         let capnp = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(capnp.contains("fromEnvironment = \"SHIM_CONTROL_TOKEN\""));
@@ -490,7 +493,7 @@ mod tests {
         );
         assert!(dir.join("dispatcher.js").is_file());
         assert!(dir.join("assets").is_dir());
-        assert!(dir.join("r2-mounts/r2").is_dir());
+        assert!(r2_dir.join("r2").is_dir());
 
         {
             let _backend =
@@ -509,6 +512,11 @@ mod tests {
             !dir.exists(),
             "owned runtime dir should be cleaned up on drop"
         );
+        assert!(
+            r2_dir.join("r2").is_dir(),
+            "persistent R2 state dir must survive runtime_dir cleanup on drop"
+        );
+        let _ = std::fs::remove_dir_all(&r2_dir);
     }
 
     #[tokio::test]

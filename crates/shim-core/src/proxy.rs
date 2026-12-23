@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderName, HeaderValue, Request, Response, StatusCode, header};
 use axum::routing::any;
 #[cfg(unix)]
@@ -48,7 +48,11 @@ pub async fn spawn_task_proxy(
         .with_state(state);
 
     tokio::spawn(async move {
-        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let server = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
         });
         if let Err(err) = server.await {
@@ -84,7 +88,21 @@ fn connection_header_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
         .collect()
 }
 
-async fn proxy_handler(State(state): State<ProxyState>, mut req: Request<Body>) -> Response<Body> {
+async fn proxy_handler(
+    State(state): State<ProxyState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    mut req: Request<Body>,
+) -> Response<Body> {
+    if !req.headers().contains_key("x-forwarded-for")
+        && let Ok(val) = HeaderValue::from_str(&peer_addr.ip().to_string())
+    {
+        req.headers_mut().insert("x-forwarded-for", val);
+    }
+    if !req.headers().contains_key("x-forwarded-proto") {
+        req.headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    }
+
     #[cfg(unix)]
     if req.headers().contains_key(header::UPGRADE)
         && let Some(sock_path) = state.backend.upgrade_socket_path()

@@ -59,6 +59,14 @@ pub struct WranglerR2Bucket {
     pub bucket_name: Option<String>,
 }
 
+/// Resolved R2 bucket binding with a stable storage scope across Pod restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct R2BucketBinding {
+    pub binding: String,
+    pub scope: String,
+}
+
 /// Extracted Worker bundle ready to be registered in `workerd`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,7 +84,7 @@ pub struct WorkerBundleSpec {
     pub hosts_path: Option<PathBuf>,
     pub assets_root: Option<PathBuf>,
     pub assets_binding: Option<String>,
-    pub r2_bindings: Vec<String>,
+    pub r2_buckets: Vec<R2BucketBinding>,
     pub annotations: BTreeMap<String, String>,
 }
 
@@ -398,6 +406,38 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
 
+    let k8s_ns = annotations
+        .get("io.kubernetes.cri.sandbox-namespace")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let k8s_pod = annotations
+        .get("io.kubernetes.cri.sandbox-name")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+
+    let r2_buckets = wrangler
+        .r2_buckets
+        .into_iter()
+        .map(|b| {
+            let bucket_id = b
+                .bucket_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| wrangler.name.clone())
+                .or_else(|| k8s_pod.map(str::to_string))
+                .unwrap_or_else(|| b.binding.clone());
+            let scope = match k8s_ns {
+                Some(ns) => format!("{ns}/{bucket_id}"),
+                None => format!("local/{bucket_id}"),
+            };
+            R2BucketBinding {
+                binding: b.binding,
+                scope,
+            }
+        })
+        .collect();
+
     Ok(WorkerBundleSpec {
         main_module,
         compatibility_date: wrangler
@@ -414,7 +454,7 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         hosts_path: extract_mount_source(&spec, "/etc/hosts"),
         assets_root,
         assets_binding,
-        r2_bindings: wrangler.r2_buckets.into_iter().map(|b| b.binding).collect(),
+        r2_buckets,
         annotations,
     })
 }
