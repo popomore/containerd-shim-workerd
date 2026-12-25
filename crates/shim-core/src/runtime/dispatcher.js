@@ -66,50 +66,72 @@ function buildDoWrapperModule(mainModule) {
 import * as userMod from ${JSON.stringify(importPath)};
 export * from ${JSON.stringify(importPath)};
 
+class DurableObjectId {
+  constructor(str, name) {
+    this._s = str;
+    if (name !== undefined) this.name = name;
+  }
+  toString() { return this._s; }
+  equals(other) { return String(other) === this._s; }
+}
+
+class DurableObjectStub {
+  constructor(id, rpc, className) {
+    this.id = id;
+    this.name = id?.name;
+    this._rpc = rpc;
+    this._className = className;
+  }
+  fetch(input, init) {
+    const req = input instanceof Request ? (init ? new Request(input, init) : input) : new Request(input, init);
+    const headers = new Headers(req.headers);
+    headers.set(${JSON.stringify(HEADER_DO_CLASS)}, this._className);
+    headers.set(${JSON.stringify(HEADER_DO_KEY)}, String(this.id));
+    return this._rpc.fetch(new Request(req, { headers }));
+  }
+}
+
+class DurableObjectNamespace {
+  constructor(rpc, className) {
+    this._rpc = rpc;
+    this._className = className;
+  }
+  idFromName(name) {
+    return new DurableObjectId("name:" + String(name), String(name));
+  }
+  idFromString(id) {
+    return new DurableObjectId(String(id));
+  }
+  newUniqueId() {
+    return new DurableObjectId("uniq:" + crypto.randomUUID());
+  }
+  get(id) {
+    const objId = typeof id === "string" ? new DurableObjectId(id) : id;
+    return new DurableObjectStub(objId, this._rpc, this._className);
+  }
+  getByName(name) {
+    return this.get(this.idFromName(name));
+  }
+}
+
 function wrapEnv(env) {
   if (!env || !env.__SHIM_DO_RPC || !env.__SHIM_DO_BINDINGS) return env;
   const wrapped = Object.create(env);
   const bindings = JSON.parse(env.__SHIM_DO_BINDINGS);
   for (const { binding, className } of bindings) {
-    const rpc = env.__SHIM_DO_RPC;
-    wrapped[binding] = {
-      idFromName(name) {
-        const s = "name:" + String(name);
-        return { toString: () => s, equals: (o) => String(o) === s, name: String(name) };
-      },
-      idFromString(id) {
-        const s = String(id);
-        return { toString: () => s, equals: (o) => String(o) === s };
-      },
-      newUniqueId() {
-        const s = "uniq:" + crypto.randomUUID();
-        return { toString: () => s, equals: (o) => String(o) === s };
-      },
-      get(id) {
-        const key = typeof id === "string" ? id : String(id);
-        return {
-          id,
-          name: id?.name,
-          fetch(input, init) {
-            const req = input instanceof Request ? (init ? new Request(input, init) : input) : new Request(input, init);
-            const headers = new Headers(req.headers);
-            headers.set(${JSON.stringify(HEADER_DO_CLASS)}, className);
-            headers.set(${JSON.stringify(HEADER_DO_KEY)}, key);
-            return rpc.fetch(new Request(req, { headers }));
-          },
-        };
-      },
-      getByName(name) {
-        return this.get(this.idFromName(name));
-      },
-    };
+    wrapped[binding] = new DurableObjectNamespace(env.__SHIM_DO_RPC, className);
   }
   return wrapped;
 }
 
 export default {
   fetch(request, env, ctx) {
-    return userMod.default.fetch(request, wrapEnv(env), ctx);
+    const wrappedEnv = wrapEnv(env);
+    const handler = userMod.default;
+    if (typeof handler === "function") {
+      return new handler(ctx, wrappedEnv).fetch(request);
+    }
+    return handler.fetch(request, wrappedEnv, ctx);
   },
 };
 `;
