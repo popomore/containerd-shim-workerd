@@ -56,6 +56,7 @@ pub mod defaults {
     pub const ASSETS_DIR_NAME: &str = "assets";
     pub const R2_MOUNTS_DIR_NAME: &str = "r2-mounts";
     pub const R2_SUBDIR_NAME: &str = "r2";
+    pub const DO_STORAGE_SUBDIR_NAME: &str = "do-storage";
 
     pub const OCI_APP_DIR: &str = "app";
     pub const OCI_ROOTFS_DIR: &str = "rootfs";

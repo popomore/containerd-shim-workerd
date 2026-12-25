@@ -7,6 +7,7 @@ const config :Workerd.Config = (
     (name = "r2", worker = .r2Worker),
     (name = "r2Bucket", bucket = (path = "r2", localDisk = "r2Disk")),
     (name = "r2Disk", disk = (path = "r2-mounts", writable = true)),
+    (name = "doDisk", disk = (path = "r2-mounts/do-storage", writable = true)),
     (name = "shimOutbound", external = (address = "unix:outbound.sock", http = ()))
   ],
   sockets = [
@@ -28,9 +29,14 @@ const dispatcherWorker :Workerd.Worker = (
     (name = "LOADER", workerLoader = ()),
     (name = "NATIVE_ASSETS", service = (name = "assets", entrypoint = "AssetWorker")),
     (name = "NATIVE_R2", r2Bucket = (name = "r2", props = (json = "{\"bucket\":\"default\"}"))),
+    (name = "SUPERVISOR", durableObjectNamespace = (className = "PodDurableObjectSupervisor")),
     (name = "SHIM_OUTBOUND", service = "shimOutbound"),
     (name = "SHIM_CONTROL_TOKEN", fromEnvironment = "SHIM_CONTROL_TOKEN")
-  ]
+  ],
+  durableObjectNamespaces = [
+    (className = "PodDurableObjectSupervisor", uniqueKey = "containerd-shim-workerd-supervisor", enableSql = true)
+  ],
+  durableObjectStorage = (localDisk = "doDisk")
 );
 
 const r2Worker :Workerd.Worker = (
