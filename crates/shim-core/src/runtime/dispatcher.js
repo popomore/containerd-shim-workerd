@@ -1,12 +1,16 @@
 // Host Dispatcher Worker running inside vanilla `workerd --experimental`.
 // Uses `env.LOADER` (Dynamic Worker Loader) to manage multiple Pod Workers
-// inside a shared V8 Isolate pool, backed by workerd's native AssetsService
-// and native ClusterBucket (/workerd/r2.js) without modifying workerd source code.
+// inside a shared V8 Isolate pool, backed by workerd's native AssetsService,
+// native ClusterBucket (/workerd/r2.js), and SQLite-backed Durable Object
+// Facets without modifying workerd source code.
 
-import { WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 const HEADER_TASK_ID = "x-workerd-task-id";
 const HEADER_TARGET_URL = "x-workerd-target-url";
+const HEADER_DO_TASK_ID = "x-workerd-do-task-id";
+const HEADER_DO_CLASS = "x-workerd-do-class";
+const HEADER_DO_KEY = "x-workerd-do-key";
 const CONTROL_PREFIX = "/_shim/";
 const PATH_HEALTH = "/_shim/health";
 const WORKER_ROUTE_RE = /^\/_shim\/workers\/([^/]+)$/;
@@ -14,6 +18,7 @@ const OUTBOUND_ORIGIN = "http://shim-outbound";
 const ASSETS_ORIGIN = "http://assets";
 const DEFAULT_COMPATIBILITY_DATE = "2026-01-01";
 const DEFAULT_MAIN_MODULE = "index.js";
+const SHIM_DO_ENTRY_MODULE = "__shim_do_entry.mjs";
 
 /** @type {Map<string, any>} */
 const registry = new Map();
@@ -55,6 +60,157 @@ function buildModules(spec) {
   return modules;
 }
 
+function buildDoWrapperModule(mainModule) {
+  const importPath = `./${mainModule.replace(/^\.\//, "")}`;
+  return `
+import * as userMod from ${JSON.stringify(importPath)};
+export * from ${JSON.stringify(importPath)};
+
+function wrapEnv(env) {
+  if (!env || !env.__SHIM_DO_RPC || !env.__SHIM_DO_BINDINGS) return env;
+  const wrapped = Object.create(env);
+  const bindings = JSON.parse(env.__SHIM_DO_BINDINGS);
+  for (const { binding, className } of bindings) {
+    const rpc = env.__SHIM_DO_RPC;
+    wrapped[binding] = {
+      idFromName(name) {
+        const s = "name:" + String(name);
+        return { toString: () => s, equals: (o) => String(o) === s, name: String(name) };
+      },
+      idFromString(id) {
+        const s = String(id);
+        return { toString: () => s, equals: (o) => String(o) === s };
+      },
+      newUniqueId() {
+        const s = "uniq:" + crypto.randomUUID();
+        return { toString: () => s, equals: (o) => String(o) === s };
+      },
+      get(id) {
+        const key = typeof id === "string" ? id : String(id);
+        return {
+          id,
+          name: id?.name,
+          fetch(input, init) {
+            const req = input instanceof Request ? (init ? new Request(input, init) : input) : new Request(input, init);
+            const headers = new Headers(req.headers);
+            headers.set(${JSON.stringify(HEADER_DO_CLASS)}, className);
+            headers.set(${JSON.stringify(HEADER_DO_KEY)}, key);
+            return rpc.fetch(new Request(req, { headers }));
+          },
+        };
+      },
+      getByName(name) {
+        return this.get(this.idFromName(name));
+      },
+    };
+  }
+  return wrapped;
+}
+
+export default {
+  fetch(request, env, ctx) {
+    return userMod.default.fetch(request, wrapEnv(env), ctx);
+  },
+};
+`;
+}
+
+function matchesRunWorkerFirst(pathname, runWorkerFirst) {
+  if (runWorkerFirst === undefined || runWorkerFirst === null || runWorkerFirst === true) {
+    return true;
+  }
+  if (runWorkerFirst === false) {
+    return false;
+  }
+  if (Array.isArray(runWorkerFirst)) {
+    for (const pattern of runWorkerFirst) {
+      if (typeof pattern !== "string") continue;
+      if (pattern.endsWith("/*")) {
+        const prefix = pattern.slice(0, -1); // keep trailing '/'
+        if (pathname.startsWith(prefix) || pathname === prefix.slice(0, -1)) return true;
+      } else if (pathname === pattern) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+function loadDynamicWorker(taskId, spec, env, ctx) {
+  const cacheKey = `${taskId}:g${spec.generation}`;
+  return env.LOADER.get(cacheKey, async () => {
+    // Load JS & Wasm modules lazily from the Rust Shim over `unix:outbound.sock`
+    // only on cold start (or after LRU Isolate eviction) so neither Rust nor
+    // `dispatcher.js` keeps duplicate multi-MB source strings in memory.
+    let payload = spec;
+    if (!payload.modules || Object.keys(payload.modules).length === 0) {
+      const bundleResp = await env.SHIM_OUTBOUND.fetch(
+        `${OUTBOUND_ORIGIN}/_shim/bundle/${encodeURIComponent(taskId)}`,
+        {
+          headers: {
+            authorization: `Bearer ${env.SHIM_CONTROL_TOKEN || ""}`,
+          },
+        }
+      );
+      if (!bundleResp.ok) {
+        throw new Error(
+          `failed to lazy-load bundle for ${taskId}: HTTP ${bundleResp.status}`
+        );
+      }
+      payload = await bundleResp.json();
+    }
+
+    const modules = buildModules(payload);
+    const workerEnv = { ...(spec.env || {}) };
+    if (spec.assetsBinding && ctx?.exports?.AssetProxy) {
+      workerEnv[spec.assetsBinding] = ctx.exports.AssetProxy({
+        props: {
+          taskId,
+          notFoundHandling: spec.assetsNotFoundHandling || "none",
+        },
+      });
+    }
+    if (Array.isArray(spec.r2Buckets) && ctx?.exports?.R2Proxy) {
+      for (const item of spec.r2Buckets) {
+        workerEnv[item.binding] = ctx.exports.R2Proxy({
+          props: { taskId, binding: item.binding, scope: item.scope },
+        });
+      }
+    }
+
+    let mainModule = spec.mainModule || DEFAULT_MAIN_MODULE;
+    if (Array.isArray(spec.durableObjects) && spec.durableObjects.length > 0 && ctx?.exports?.DoNamespaceProxy) {
+      modules[SHIM_DO_ENTRY_MODULE] = { js: buildDoWrapperModule(mainModule) };
+      mainModule = SHIM_DO_ENTRY_MODULE;
+      workerEnv.__SHIM_DO_BINDINGS = JSON.stringify(
+        spec.durableObjects.map((d) => ({ binding: d.binding, className: d.className }))
+      );
+      workerEnv.__SHIM_DO_RPC = ctx.exports.DoNamespaceProxy({
+        props: {
+          taskId,
+          scopes: Object.fromEntries(spec.durableObjects.map((d) => [d.className, d.scope])),
+        },
+      });
+    }
+
+    const workerConfig = {
+      compatibilityDate: spec.compatibilityDate || DEFAULT_COMPATIBILITY_DATE,
+      compatibilityFlags: spec.compatibilityFlags || [],
+      mainModule,
+      modules,
+      env: workerEnv,
+    };
+    if (ctx?.exports?.PodTailWorker) {
+      workerConfig.tails = [ctx.exports.PodTailWorker({ props: { taskId } })];
+    }
+    if (ctx?.exports?.OutboundProxy) {
+      workerConfig.globalOutbound = ctx.exports.OutboundProxy({ props: { taskId } });
+    }
+    return workerConfig;
+  });
+}
+
 /**
  * Thin per-Pod AssetWorker proxy delegating to workerd's native `AssetsService`
  * via per-task symlinks under `<runtime_dir>/assets/<taskId>`.
@@ -63,6 +219,7 @@ export class AssetProxy extends WorkerEntrypoint {
   async fetch(request) {
     const taskId = this.ctx.props?.taskId;
     if (!taskId) return new Response("assets unavailable", { status: 503 });
+    const notFoundHandling = this.ctx.props?.notFoundHandling || "none";
 
     const url = new URL(request.url);
     let decodedReqPath;
@@ -93,7 +250,16 @@ export class AssetProxy extends WorkerEntrypoint {
       return new Response("forbidden", { status: 403 });
     }
 
-    return this.env.NATIVE_ASSETS.fetch(new Request(targetUrl, request));
+    const resp = await this.env.NATIVE_ASSETS.fetch(new Request(targetUrl, request));
+    if (
+      resp.status === 404 &&
+      notFoundHandling === "single-page-application" &&
+      (request.method === "GET" || request.method === "HEAD")
+    ) {
+      const spaUrl = new URL(`${ASSETS_ORIGIN}/${encodedTaskId}/index.html`);
+      return this.env.NATIVE_ASSETS.fetch(new Request(spaUrl, { method: request.method }));
+    }
+    return resp;
   }
 }
 
@@ -111,6 +277,59 @@ export class OutboundProxy extends WorkerEntrypoint {
     headers.set(HEADER_TARGET_URL, request.url);
     const proxyReq = new Request(`${OUTBOUND_ORIGIN}/`, new Request(request, { headers }));
     return this.env.SHIM_OUTBOUND.fetch(proxyReq);
+  }
+}
+
+/**
+ * Routes dynamic Worker Durable Object stub `fetch()` calls into the host's
+ * SQLite-enabled `PodDurableObjectSupervisor` keyed by `<scope>:<objectKey>`.
+ */
+export class DoNamespaceProxy extends WorkerEntrypoint {
+  async fetch(request) {
+    const taskId = this.ctx.props?.taskId;
+    const scopes = this.ctx.props?.scopes || {};
+    const className = request.headers.get(HEADER_DO_CLASS);
+    const objectKey = request.headers.get(HEADER_DO_KEY);
+    if (!taskId || !className || !objectKey) {
+      return new Response("invalid durable object request", { status: 400 });
+    }
+    const scope = scopes[className] || `${taskId}/${className}`;
+    const supervisorId = this.env.SUPERVISOR.idFromName(`${scope}:${objectKey}`);
+    const stub = this.env.SUPERVISOR.get(supervisorId);
+
+    const headers = new Headers(request.headers);
+    headers.delete(HEADER_DO_KEY);
+    headers.set(HEADER_DO_TASK_ID, taskId);
+    headers.set(HEADER_DO_CLASS, className);
+    return stub.fetch(new Request(request, { headers }));
+  }
+}
+
+/**
+ * Host Supervisor Durable Object that materializes each dynamic Pod Worker's
+ * Durable Object class inside an isolated SQLite-backed Durable Object Facet.
+ */
+export class PodDurableObjectSupervisor extends DurableObject {
+  async fetch(request) {
+    const taskId = request.headers.get(HEADER_DO_TASK_ID);
+    const className = request.headers.get(HEADER_DO_CLASS);
+    if (!taskId || !className) {
+      return new Response("missing durable object routing headers", { status: 400 });
+    }
+    const spec = registry.get(taskId);
+    if (!spec) {
+      return new Response(`worker not found for task ${taskId}`, { status: 503 });
+    }
+
+    const headers = new Headers(request.headers);
+    headers.delete(HEADER_DO_TASK_ID);
+    headers.delete(HEADER_DO_CLASS);
+    const cleanReq = new Request(request, { headers });
+
+    const facet = this.ctx.facets.get("do", () => ({
+      class: loadDynamicWorker(taskId, spec, this.env, this.ctx).getDurableObjectClass(className),
+    }));
+    return facet.fetch(cleanReq);
   }
 }
 
@@ -234,60 +453,32 @@ export default {
       return new Response(`worker not found for task ${taskId}`, { status: 503 });
     }
 
-    const cacheKey = `${taskId}:g${spec.generation}`;
-    const worker = env.LOADER.get(cacheKey, async () => {
-      // Load JS & Wasm modules lazily from the Rust Shim over `unix:outbound.sock`
-      // only on cold start (or after LRU Isolate eviction) so neither Rust nor
-      // `dispatcher.js` keeps duplicate multi-MB source strings in memory.
-      let payload = spec;
-      if (!payload.modules || Object.keys(payload.modules).length === 0) {
-        const bundleResp = await env.SHIM_OUTBOUND.fetch(
-          `${OUTBOUND_ORIGIN}/_shim/bundle/${encodeURIComponent(taskId)}`,
-          {
-            headers: {
-              authorization: `Bearer ${env.SHIM_CONTROL_TOKEN || ""}`,
-            },
-          }
-        );
-        if (!bundleResp.ok) {
-          throw new Error(
-            `failed to lazy-load bundle for ${taskId}: HTTP ${bundleResp.status}`
-          );
-        }
-        payload = await bundleResp.json();
-      }
-
-      const workerEnv = { ...(spec.env || {}) };
-      if (spec.assetsBinding && ctx?.exports?.AssetProxy) {
-        workerEnv[spec.assetsBinding] = ctx.exports.AssetProxy({ props: { taskId } });
-      }
-      if (Array.isArray(spec.r2Buckets) && ctx?.exports?.R2Proxy) {
-        for (const item of spec.r2Buckets) {
-          workerEnv[item.binding] = ctx.exports.R2Proxy({
-            props: { taskId, binding: item.binding, scope: item.scope },
-          });
-        }
-      }
-      const workerConfig = {
-        compatibilityDate: spec.compatibilityDate || DEFAULT_COMPATIBILITY_DATE,
-        compatibilityFlags: spec.compatibilityFlags || [],
-        mainModule: spec.mainModule || DEFAULT_MAIN_MODULE,
-        modules: buildModules(payload),
-        env: workerEnv,
-      };
-      if (ctx?.exports?.PodTailWorker) {
-        workerConfig.tails = [ctx.exports.PodTailWorker({ props: { taskId } })];
-      }
-      if (ctx?.exports?.OutboundProxy) {
-        workerConfig.globalOutbound = ctx.exports.OutboundProxy({ props: { taskId } });
-      }
-      return workerConfig;
-    });
-
     try {
       const forwardedHeaders = new Headers(request.headers);
       forwardedHeaders.delete(HEADER_TASK_ID);
       const forwardedReq = new Request(request, { headers: forwardedHeaders });
+
+      // Serve static assets first when `assets.run_worker_first` is false or
+      // an array of path patterns that does not match the request path.
+      if (
+        spec.assetsHasDir &&
+        !matchesRunWorkerFirst(url.pathname, spec.assetsRunWorkerFirst) &&
+        ctx?.exports?.AssetProxy
+      ) {
+        const assetProxy = ctx.exports.AssetProxy({
+          props: {
+            taskId,
+            notFoundHandling: spec.assetsNotFoundHandling || "none",
+          },
+        });
+        const assetResp = await assetProxy.fetch(forwardedReq.clone());
+        if (assetResp.status !== 404 || spec.assetsNotFoundHandling === "single-page-application") {
+          emitLog(taskId, "info", `${request.method} ${url.pathname} -> ${assetResp.status}`);
+          return assetResp;
+        }
+      }
+
+      const worker = loadDynamicWorker(taskId, spec, env, ctx);
       const resp = await worker.getEntrypoint().fetch(forwardedReq);
       emitLog(taskId, "info", `${request.method} ${url.pathname} -> ${resp.status}`);
       return resp;

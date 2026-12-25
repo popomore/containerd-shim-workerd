@@ -23,7 +23,9 @@ use crate::consts::{defaults, env as env_keys, protocol};
 use crate::error::{Result, ShimError};
 #[cfg(unix)]
 use crate::net::http::{UnixHttpClient, build_unix_http_client};
-use crate::oci::bundle::{R2BucketBinding, WorkerBundleSpec};
+use crate::oci::bundle::{
+    AssetsRunWorkerFirst, DurableObjectBinding, R2BucketBinding, WorkerBundleSpec,
+};
 #[cfg(test)]
 use crate::runtime::logs::LogEntry;
 use crate::runtime::logs::LogRouter;
@@ -54,7 +56,15 @@ pub struct WorkerRegistration {
     pub wasm_count: usize,
     pub env: BTreeMap<String, serde_json::Value>,
     pub assets_binding: Option<String>,
+    #[serde(default)]
+    pub assets_has_dir: bool,
+    #[serde(default)]
+    pub assets_run_worker_first: AssetsRunWorkerFirst,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets_not_found_handling: Option<String>,
     pub r2_buckets: Vec<R2BucketBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub durable_objects: Vec<DurableObjectBinding>,
 }
 
 impl WorkerRegistration {
@@ -71,7 +81,11 @@ impl WorkerRegistration {
             wasm_count: spec.wasm_modules.len(),
             env: spec.env.clone(),
             assets_binding: spec.assets_binding.clone(),
+            assets_has_dir: spec.assets_root.is_some(),
+            assets_run_worker_first: spec.assets_run_worker_first.clone(),
+            assets_not_found_handling: spec.assets_not_found_handling.clone(),
             r2_buckets: spec.r2_buckets.clone(),
+            durable_objects: spec.durable_objects.clone(),
         }
     }
 }
@@ -196,6 +210,7 @@ impl WorkerdProcessBackend {
         let r2_mounts_link = runtime_dir.join(defaults::R2_MOUNTS_DIR_NAME);
         if let Some(persistent_r2) = r2_state_dir {
             fs::create_dir_all(persistent_r2.join(defaults::R2_SUBDIR_NAME))?;
+            fs::create_dir_all(persistent_r2.join(defaults::DO_STORAGE_SUBDIR_NAME))?;
             #[cfg(unix)]
             {
                 let _ = fs::set_permissions(persistent_r2, fs::Permissions::from_mode(0o700));
@@ -205,9 +220,13 @@ impl WorkerdProcessBackend {
                 }
             }
             #[cfg(not(unix))]
-            fs::create_dir_all(r2_mounts_link.join(defaults::R2_SUBDIR_NAME))?;
+            {
+                fs::create_dir_all(r2_mounts_link.join(defaults::R2_SUBDIR_NAME))?;
+                fs::create_dir_all(r2_mounts_link.join(defaults::DO_STORAGE_SUBDIR_NAME))?;
+            }
         } else {
             fs::create_dir_all(r2_mounts_link.join(defaults::R2_SUBDIR_NAME))?;
+            fs::create_dir_all(r2_mounts_link.join(defaults::DO_STORAGE_SUBDIR_NAME))?;
         }
 
         fs::write(
@@ -745,7 +764,11 @@ mod tests {
             wasm_count: 0,
             env: BTreeMap::new(),
             assets_binding: None,
+            assets_has_dir: false,
+            assets_run_worker_first: AssetsRunWorkerFirst::default(),
+            assets_not_found_handling: None,
             r2_buckets: vec![],
+            durable_objects: vec![],
         };
         backend.register_worker("pod-a", reg).await.unwrap();
 

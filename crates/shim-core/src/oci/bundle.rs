@@ -40,17 +40,53 @@ pub struct WranglerConfig {
     pub assets: Option<WranglerAssets>,
     #[serde(default)]
     pub r2_buckets: Vec<WranglerR2Bucket>,
+    #[serde(default)]
+    pub durable_objects: Option<WranglerDurableObjects>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AssetsRunWorkerFirst {
+    Bool(bool),
+    Patterns(Vec<String>),
+}
+
+impl Default for AssetsRunWorkerFirst {
+    fn default() -> Self {
+        Self::Bool(true)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WranglerAssets {
     pub directory: String,
-    #[serde(default = "default_assets_binding")]
-    pub binding: String,
+    #[serde(default)]
+    pub binding: Option<String>,
+    #[serde(default)]
+    pub run_worker_first: Option<AssetsRunWorkerFirst>,
+    #[serde(default)]
+    pub not_found_handling: Option<String>,
 }
 
-fn default_assets_binding() -> String {
-    defaults::ASSETS_BINDING.to_string()
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct WranglerDurableObjects {
+    #[serde(default)]
+    pub bindings: Vec<WranglerDurableObjectBinding>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WranglerDurableObjectBinding {
+    pub name: String,
+    pub class_name: String,
+}
+
+/// Resolved Durable Object binding with a stable storage scope across Pod restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableObjectBinding {
+    pub binding: String,
+    pub class_name: String,
+    pub scope: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -85,7 +121,10 @@ pub struct WorkerBundleSpec {
     pub hosts_path: Option<PathBuf>,
     pub assets_root: Option<PathBuf>,
     pub assets_binding: Option<String>,
+    pub assets_run_worker_first: AssetsRunWorkerFirst,
+    pub assets_not_found_handling: Option<String>,
     pub r2_buckets: Vec<R2BucketBinding>,
+    pub durable_objects: Vec<DurableObjectBinding>,
     pub annotations: BTreeMap<String, String>,
 }
 
@@ -307,19 +346,28 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         WranglerConfig::default()
     };
 
-    let (assets_root, assets_binding) = match &wrangler.assets {
-        Some(a) => {
-            let dir = app_dir.join(a.directory.trim_start_matches("./"));
-            if !dir.is_dir() {
-                return Err(ShimError::InvalidBundle {
-                    path: dir.display().to_string(),
-                    reason: format!("assets.directory '{}' not found", a.directory),
+    let (assets_root, assets_binding, assets_run_worker_first, assets_not_found_handling) =
+        match &wrangler.assets {
+            Some(a) => {
+                let dir = app_dir.join(a.directory.trim_start_matches("./"));
+                if !dir.is_dir() {
+                    return Err(ShimError::InvalidBundle {
+                        path: dir.display().to_string(),
+                        reason: format!("assets.directory '{}' not found", a.directory),
+                    });
+                }
+                let run_first = a.run_worker_first.clone().unwrap_or_default();
+                let binding = a.binding.clone().or_else(|| {
+                    if matches!(run_first, AssetsRunWorkerFirst::Bool(true)) {
+                        Some(defaults::ASSETS_BINDING.to_string())
+                    } else {
+                        None
+                    }
                 });
+                (Some(dir), binding, run_first, a.not_found_handling.clone())
             }
-            (Some(dir), Some(a.binding.clone()))
-        }
-        None => (None, None),
-    };
+            None => (None, None, AssetsRunWorkerFirst::default(), None),
+        };
 
     let mut modules = BTreeMap::new();
     let mut wasm_modules = BTreeMap::new();
@@ -439,6 +487,27 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         })
         .collect();
 
+    let app_scope_name = wrangler
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(k8s_pod)
+        .unwrap_or("default");
+    let durable_objects = wrangler
+        .durable_objects
+        .map(|d| d.bindings)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| {
+            let ns_prefix = k8s_ns.unwrap_or("local");
+            DurableObjectBinding {
+                binding: b.name,
+                scope: format!("{ns_prefix}/{app_scope_name}/{}", b.class_name),
+                class_name: b.class_name,
+            }
+        })
+        .collect();
+
     Ok(WorkerBundleSpec {
         main_module,
         compatibility_date: wrangler
@@ -455,7 +524,10 @@ pub fn load_oci_bundle(bundle_dir: impl AsRef<Path>) -> Result<WorkerBundleSpec>
         hosts_path: extract_mount_source(&spec, defaults::OCI_HOSTS_PATH),
         assets_root,
         assets_binding,
+        assets_run_worker_first,
+        assets_not_found_handling,
         r2_buckets,
+        durable_objects,
         annotations,
     })
 }
@@ -758,6 +830,73 @@ mod tests {
             load_oci_bundle(&dir),
             Err(ShimError::InvalidBundle { .. })
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_oci_bundle_parses_durable_objects_and_assets_routing() {
+        let dir = temp_dir("do-and-assets");
+        let app = dir.join("rootfs/app");
+        fs::create_dir_all(app.join("public")).unwrap();
+        fs::write(app.join("index.js"), "export default { fetch() {} };").unwrap();
+        fs::write(app.join("public/index.html"), "<h1>ok</h1>").unwrap();
+        fs::write(
+            app.join("wrangler.json"),
+            r#"{
+              "name": "schevia",
+              "main": "index.js",
+              "compatibility_date": "2026-11-27",
+              "assets": {
+                "directory": "public",
+                "run_worker_first": ["/api/*", "/mcp", "/mcp/"],
+                "not_found_handling": "single-page-application"
+              },
+              "durable_objects": {
+                "bindings": [
+                  { "name": "APPLICATIONS", "class_name": "Application" }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        write_oci_config(
+            &dir,
+            serde_json::json!({
+                "process": {
+                    "user": { "uid": 0, "gid": 0 },
+                    "args": ["/app/index.js"],
+                    "env": [],
+                    "cwd": "/app"
+                },
+                "annotations": {
+                    "io.kubernetes.cri.sandbox-namespace": "homelab-schevia-workerd"
+                }
+            }),
+        );
+
+        let spec = load_oci_bundle(&dir).unwrap();
+        assert_eq!(spec.assets_binding, None);
+        assert_eq!(
+            spec.assets_run_worker_first,
+            AssetsRunWorkerFirst::Patterns(vec![
+                "/api/*".to_string(),
+                "/mcp".to_string(),
+                "/mcp/".to_string()
+            ])
+        );
+        assert_eq!(
+            spec.assets_not_found_handling.as_deref(),
+            Some("single-page-application")
+        );
+        assert_eq!(
+            spec.durable_objects,
+            vec![DurableObjectBinding {
+                binding: "APPLICATIONS".to_string(),
+                class_name: "Application".to_string(),
+                scope: "homelab-schevia-workerd/schevia/Application".to_string(),
+            }]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

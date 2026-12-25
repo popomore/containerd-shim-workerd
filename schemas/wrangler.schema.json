@@ -49,6 +49,37 @@
           "type": "string",
           "minLength": 1,
           "default": "ASSETS"
+        },
+        "run_worker_first": {
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          ]
+        },
+        "not_found_handling": {
+          "type": "string",
+          "enum": ["none", "single-page-application", "404-page"]
+        }
+      }
+    },
+    "durable_objects": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["name", "class_name"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "class_name": { "type": "string", "minLength": 1 }
+            }
+          }
         }
       }
     },
