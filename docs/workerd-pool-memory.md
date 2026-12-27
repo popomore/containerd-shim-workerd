@@ -41,3 +41,28 @@ migrating connections, or running two Workerd processes against one storage
 directory. Enable idle recycling only after validating that the workload can
 retry task starts during a drain. Monitor RSS/PSS and regression-test
 persistence and graceful shutdown on Linux before rollout.
+
+## Aggregate metrics
+
+For the embedded configuration, each live shim publishes a complete Prometheus
+text exposition at `/run/containerd-shim-workerd/pid-<shim-pid>/pool-memory.prom`
+(or under `WORKERD_RUNTIME_DIR`). The file is atomically replaced at the
+supervisor sample interval. A privileged node-side collector may read these
+private runtime directories; do not relax directory permissions or expose the
+control socket. Custom configurations do not publish the file.
+
+- `workerd_pool_process_resident_memory_bytes{role="workerd"|"shim"}`: RSS of each process.
+- `workerd_pool_process_proportional_memory_bytes{role="workerd"|"shim"}`: PSS when available.
+- `workerd_pool_proportional_memory_bytes`: combined PSS, only when both samples have PSS.
+- `workerd_pool_process_memory_sample_available`: 1 when RSS is available, 0 otherwise.
+- `workerd_pool_process_pid`: sampled process identity.
+- `workerd_pool_possibly_registered_workers`: conservative registration count, not isolate count.
+- `workerd_pool_memory_sample_timestamp_seconds`: source timestamp; reject old samples
+  (for example older than 90 seconds) and files from dead shim PIDs.
+
+A dead child invalidates the metrics file until the replacement is sampled;
+a crashed shim may leave a stale directory, so collectors must verify freshness
+and process identity. Collect one file per live shim and label it with the
+node and pool identity. Do not duplicate the pool measurements into every Pod
+or treat the registration count as an exact isolate count. This does not
+implement containerd per-Pod Stats or change Kubernetes memory enforcement.
