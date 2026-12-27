@@ -49,6 +49,8 @@ pub enum CrashPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct WorkerRegistration {
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uncached_isolate: bool,
     pub main_module: String,
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
@@ -71,12 +73,21 @@ pub struct WorkerRegistration {
     pub durable_objects: Vec<DurableObjectBinding>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 impl WorkerRegistration {
     /// Builds a lightweight control-plane registration without embedding multi-MB JS/Wasm
     /// module strings; `dispatcher.js` loads module contents on-demand via `GET /_shim/bundle/{id}`.
     pub fn from_spec(spec: &WorkerBundleSpec, generation: u64) -> Self {
         Self {
             generation,
+            uncached_isolate: spec.durable_objects.is_empty()
+                && spec
+                    .annotations
+                    .get("io.containerd.workerd.isolate-cache")
+                    .is_some_and(|v| v == "off"),
             main_module: spec.main_module.clone(),
             compatibility_date: spec.compatibility_date.clone(),
             compatibility_flags: spec.compatibility_flags.clone(),
@@ -1036,6 +1047,7 @@ mod tests {
 
         let reg = WorkerRegistration {
             generation: 1,
+            uncached_isolate: false,
             main_module: "index.js".to_string(),
             compatibility_date: defaults::COMPATIBILITY_DATE.to_string(),
             compatibility_flags: vec![],
