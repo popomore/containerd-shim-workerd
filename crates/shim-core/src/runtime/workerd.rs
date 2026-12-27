@@ -141,6 +141,35 @@ pub trait WorkerdBackend: Send + Sync {
 const EMBEDDED_CONFIG_CAPNP: &str = include_str!("config.capnp");
 const EMBEDDED_DISPATCHER_JS: &str = include_str!("dispatcher.js");
 
+// Workerd v1.20261217.1's Worker.Limits.memoryMb is a UInt32 with a maximum
+// of 3584 MiB. Zero deliberately requests the native V8 default.
+const MAX_NATIVE_ISOLATE_MEMORY_MB: u64 = 3584;
+const EMBEDDED_LOADER_BINDING: &str = "workerLoader = ()";
+
+fn render_embedded_config(isolate_memory_mb: u64) -> Result<String> {
+    if isolate_memory_mb > MAX_NATIVE_ISOLATE_MEMORY_MB {
+        return Err(ShimError::Backend(format!(
+            "WORKERD_ISOLATE_MEMORY_MB must be between 0 and {MAX_NATIVE_ISOLATE_MEMORY_MB}, got {isolate_memory_mb}"
+        )));
+    }
+    // Keep config.capnp itself valid, but fail if the template changes and
+    // the native memory limit would otherwise silently stop being applied.
+    if EMBEDDED_CONFIG_CAPNP
+        .matches(EMBEDDED_LOADER_BINDING)
+        .count()
+        != 1
+    {
+        return Err(ShimError::Backend(
+            "embedded workerd config must contain exactly one workerLoader binding".into(),
+        ));
+    }
+    Ok(EMBEDDED_CONFIG_CAPNP.replacen(
+        EMBEDDED_LOADER_BINDING,
+        &format!("workerLoader = (limits = (memoryMb = {isolate_memory_mb}))"),
+        1,
+    ))
+}
+
 /// Generates a 256-bit random hex bearer token for the local Shim ↔ workerd control plane.
 pub fn generate_random_token() -> Result<String> {
     let mut bytes = [0u8; 32];
@@ -259,7 +288,10 @@ impl WorkerdProcessBackend {
             EMBEDDED_DISPATCHER_JS,
         )?;
         let config_path = runtime_dir.join(defaults::CONFIG_CAPNP_NAME);
-        fs::write(&config_path, EMBEDDED_CONFIG_CAPNP)?;
+        fs::write(
+            &config_path,
+            render_embedded_config(defaults::ISOLATE_MEMORY_MB)?,
+        )?;
 
         Ok(config_path)
     }
@@ -296,6 +328,17 @@ impl WorkerdProcessBackend {
                 ));
             }
             *guard = None;
+        }
+        // The environment variable alone is not a native workerd memory limit.
+        // Apply it to the embedded WorkerLoader binding before every spawn.
+        // Custom configurations remain operator-owned and are never rewritten.
+        if self.cleanup_runtime_dir_on_drop {
+            let config = render_embedded_config(self.isolate_memory_mb)?;
+            tokio::fs::write(&self.config_capnp, config).await?;
+            info!(
+                isolate_memory_mb = self.isolate_memory_mb,
+                "configured native workerd WorkerLoader isolate memory limit"
+            );
         }
         // Never reuse a connection pool from the previous process.
         #[cfg(unix)]
@@ -883,6 +926,54 @@ mod tests {
     use axum::routing::{any, get};
 
     use super::*;
+
+    #[test]
+    fn embedded_loader_memory_limit_is_rendered_and_validated() {
+        for limit in [0, 64, defaults::ISOLATE_MEMORY_MB, 3584] {
+            let config = render_embedded_config(limit).unwrap();
+            assert!(config.contains(&format!("workerLoader = (limits = (memoryMb = {limit}))")));
+            assert!(!config.contains("workerLoader = ()"));
+            assert!(config.contains("name = \"NATIVE_R2\""));
+        }
+        assert!(render_embedded_config(3585).is_err());
+        assert!(render_embedded_config(u64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn spawn_applies_configured_limit_without_rewriting_custom_config() {
+        let dir =
+            std::env::temp_dir().join(format!("workerd-native-limit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (embedded, limit) in [(true, 96), (true, 3585), (false, 96)] {
+            let runtime_dir = dir.join(format!("{embedded}-{limit}"));
+            fs::create_dir_all(&runtime_dir).unwrap();
+            let config_capnp = runtime_dir.join(defaults::CONFIG_CAPNP_NAME);
+            fs::write(&config_capnp, "original").unwrap();
+            let backend = WorkerdProcessBackend::new(WorkerdProcessConfig {
+                workerd_bin: runtime_dir.join("nonexistent-workerd"),
+                config_capnp: config_capnp.clone(),
+                socket_path: runtime_dir.join(defaults::WORKERD_SOCKET_NAME),
+                control_token: "test".into(),
+                isolate_memory_mb: limit,
+                logs: LogRouter::new(),
+                runtime_dir,
+                cleanup_runtime_dir_on_drop: embedded,
+            });
+            let error = backend.start().await.unwrap_err().to_string();
+            let config = fs::read_to_string(config_capnp).unwrap();
+            if embedded && limit == 96 {
+                assert!(config.contains("workerLoader = (limits = (memoryMb = 96))"));
+                assert!(error.contains("failed to spawn workerd"));
+            } else if embedded {
+                assert_eq!(config, "original");
+                assert!(error.contains("WORKERD_ISOLATE_MEMORY_MB"));
+            } else {
+                assert_eq!(config, "original");
+                assert!(error.contains("failed to spawn workerd"));
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn pool_lifecycle_refuses_recycle_with_unresolved_or_active_routes() {
