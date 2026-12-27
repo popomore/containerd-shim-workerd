@@ -794,25 +794,28 @@ mod tests {
         let tasks = TaskStore::new();
         let (exit_tx, _) = watch::channel(None);
         tasks
-            .insert(TaskRecord {
-                id: "pod-out".to_string(),
-                bundle_path: bundle_dir,
-                meta: TaskBundleMeta {
-                    memory_limit_mb: 32,
-                    container_port: 8080,
-                    netns_path: None,
-                    resolv_conf_path: None,
-                    hosts_path: None,
-                    assets_root: None,
-                    annotations: BTreeMap::new(),
+            .insert(
+                TaskRecord {
+                    id: "pod-out".to_string(),
+                    bundle_path: bundle_dir,
+                    meta: TaskBundleMeta {
+                        memory_limit_mb: 32,
+                        container_port: 8080,
+                        netns_path: None,
+                        resolv_conf_path: None,
+                        hosts_path: None,
+                        assets_root: None,
+                        annotations: BTreeMap::new(),
+                    },
+                    status: TaskStatus::Running,
+                    generation: 1,
+                    exit_code: None,
+                    listen_addr: None,
+                    proxy_shutdown: None,
+                    exit_tx,
                 },
-                status: TaskStatus::Running,
-                generation: 1,
-                exit_code: None,
-                listen_addr: None,
-                proxy_shutdown: None,
-                exit_tx,
-            })
+                0,
+            )
             .await
             .unwrap();
 
