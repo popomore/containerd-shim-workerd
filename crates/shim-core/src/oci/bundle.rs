@@ -784,6 +784,35 @@ mod tests {
     }
 
     #[test]
+    fn uncached_isolates_require_explicit_annotation_and_no_durable_objects() {
+        use crate::runtime::workerd::WorkerRegistration;
+        let dir = temp_dir("uncached");
+        let app = dir.join("rootfs/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("index.js"), "export default {};").unwrap();
+        write_oci_config(&dir, serde_json::json!({}));
+        let mut spec = load_oci_bundle(&dir).unwrap();
+        let default_registration = WorkerRegistration::from_spec(&spec, 1);
+        assert!(!default_registration.uncached_isolate);
+        assert!(
+            serde_json::to_value(default_registration)
+                .unwrap()
+                .get("uncachedIsolate")
+                .is_none()
+        );
+        spec.annotations
+            .insert("io.containerd.workerd.isolate-cache".into(), "off".into());
+        assert!(WorkerRegistration::from_spec(&spec, 1).uncached_isolate);
+        spec.durable_objects.push(DurableObjectBinding {
+            binding: "STATE".into(),
+            class_name: "State".into(),
+            scope: "test/state".into(),
+        });
+        assert!(!WorkerRegistration::from_spec(&spec, 1).uncached_isolate);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn load_oci_bundle_works_without_wrangler_and_reports_invalid_bundles() {
         let dir = temp_dir("no-wrangler");
         let app = dir.join("rootfs/app");

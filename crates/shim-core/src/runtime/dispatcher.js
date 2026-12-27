@@ -159,78 +159,83 @@ function matchesRunWorkerFirst(pathname, runWorkerFirst) {
   return true;
 }
 
+async function buildDynamicWorkerConfig(taskId, spec, env, ctx) {
+  // Load JS & Wasm modules lazily from the Rust Shim over `unix:outbound.sock`
+  // on a cold start or each uncached dispatch, so neither Rust nor
+  // `dispatcher.js` keeps duplicate multi-MB source strings in memory.
+  let payload = spec;
+  if (!payload.modules || Object.keys(payload.modules).length === 0) {
+    const bundleResp = await env.SHIM_OUTBOUND.fetch(
+      `${OUTBOUND_ORIGIN}/_shim/bundle/${encodeURIComponent(taskId)}`,
+      {
+        headers: {
+          authorization: `Bearer ${env.SHIM_CONTROL_TOKEN || ""}`,
+        },
+      }
+    );
+    if (!bundleResp.ok) {
+      throw new Error(
+        `failed to lazy-load bundle for ${taskId}: HTTP ${bundleResp.status}`
+      );
+    }
+    payload = await bundleResp.json();
+  }
+
+  const modules = buildModules(payload);
+  const workerEnv = { ...(spec.env || {}) };
+  if (spec.assetsBinding && ctx?.exports?.AssetProxy) {
+    workerEnv[spec.assetsBinding] = ctx.exports.AssetProxy({
+      props: {
+        taskId,
+        notFoundHandling: spec.assetsNotFoundHandling || "none",
+      },
+    });
+  }
+  if (Array.isArray(spec.r2Buckets) && ctx?.exports?.R2Proxy) {
+    for (const item of spec.r2Buckets) {
+      workerEnv[item.binding] = ctx.exports.R2Proxy({
+        props: { taskId, binding: item.binding, scope: item.scope },
+      });
+    }
+  }
+
+  let mainModule = spec.mainModule || DEFAULT_MAIN_MODULE;
+  if (Array.isArray(spec.durableObjects) && spec.durableObjects.length > 0 && ctx?.exports?.DoNamespaceProxy) {
+    modules[SHIM_DO_ENTRY_MODULE] = { js: buildDoWrapperModule(mainModule) };
+    mainModule = SHIM_DO_ENTRY_MODULE;
+    workerEnv.__SHIM_DO_BINDINGS = JSON.stringify(
+      spec.durableObjects.map((d) => ({ binding: d.binding, className: d.className }))
+    );
+    workerEnv.__SHIM_DO_RPC = ctx.exports.DoNamespaceProxy({
+      props: {
+        taskId,
+        scopes: Object.fromEntries(spec.durableObjects.map((d) => [d.className, d.scope])),
+      },
+    });
+  }
+
+  const workerConfig = {
+    compatibilityDate: spec.compatibilityDate || DEFAULT_COMPATIBILITY_DATE,
+    compatibilityFlags: spec.compatibilityFlags || [],
+    mainModule,
+    modules,
+    env: workerEnv,
+  };
+  if (ctx?.exports?.PodTailWorker) {
+    workerConfig.tails = [ctx.exports.PodTailWorker({ props: { taskId } })];
+  }
+  if (ctx?.exports?.OutboundProxy) {
+    workerConfig.globalOutbound = ctx.exports.OutboundProxy({ props: { taskId } });
+  }
+  return workerConfig;
+}
+
+// Named stubs may remain cached by the native loader after route deletion.
+// A stateless task may opt out of this cache. Never store an RPC stub across
+// request lifetimes, and never use unnamed workers for Durable Object facets.
 function loadDynamicWorker(taskId, spec, env, ctx) {
   const cacheKey = `${taskId}:g${spec.generation}`;
-  return env.LOADER.get(cacheKey, async () => {
-    // Load JS & Wasm modules lazily from the Rust Shim over `unix:outbound.sock`
-    // only on cold start (or after LRU Isolate eviction) so neither Rust nor
-    // `dispatcher.js` keeps duplicate multi-MB source strings in memory.
-    let payload = spec;
-    if (!payload.modules || Object.keys(payload.modules).length === 0) {
-      const bundleResp = await env.SHIM_OUTBOUND.fetch(
-        `${OUTBOUND_ORIGIN}/_shim/bundle/${encodeURIComponent(taskId)}`,
-        {
-          headers: {
-            authorization: `Bearer ${env.SHIM_CONTROL_TOKEN || ""}`,
-          },
-        }
-      );
-      if (!bundleResp.ok) {
-        throw new Error(
-          `failed to lazy-load bundle for ${taskId}: HTTP ${bundleResp.status}`
-        );
-      }
-      payload = await bundleResp.json();
-    }
-
-    const modules = buildModules(payload);
-    const workerEnv = { ...(spec.env || {}) };
-    if (spec.assetsBinding && ctx?.exports?.AssetProxy) {
-      workerEnv[spec.assetsBinding] = ctx.exports.AssetProxy({
-        props: {
-          taskId,
-          notFoundHandling: spec.assetsNotFoundHandling || "none",
-        },
-      });
-    }
-    if (Array.isArray(spec.r2Buckets) && ctx?.exports?.R2Proxy) {
-      for (const item of spec.r2Buckets) {
-        workerEnv[item.binding] = ctx.exports.R2Proxy({
-          props: { taskId, binding: item.binding, scope: item.scope },
-        });
-      }
-    }
-
-    let mainModule = spec.mainModule || DEFAULT_MAIN_MODULE;
-    if (Array.isArray(spec.durableObjects) && spec.durableObjects.length > 0 && ctx?.exports?.DoNamespaceProxy) {
-      modules[SHIM_DO_ENTRY_MODULE] = { js: buildDoWrapperModule(mainModule) };
-      mainModule = SHIM_DO_ENTRY_MODULE;
-      workerEnv.__SHIM_DO_BINDINGS = JSON.stringify(
-        spec.durableObjects.map((d) => ({ binding: d.binding, className: d.className }))
-      );
-      workerEnv.__SHIM_DO_RPC = ctx.exports.DoNamespaceProxy({
-        props: {
-          taskId,
-          scopes: Object.fromEntries(spec.durableObjects.map((d) => [d.className, d.scope])),
-        },
-      });
-    }
-
-    const workerConfig = {
-      compatibilityDate: spec.compatibilityDate || DEFAULT_COMPATIBILITY_DATE,
-      compatibilityFlags: spec.compatibilityFlags || [],
-      mainModule,
-      modules,
-      env: workerEnv,
-    };
-    if (ctx?.exports?.PodTailWorker) {
-      workerConfig.tails = [ctx.exports.PodTailWorker({ props: { taskId } })];
-    }
-    if (ctx?.exports?.OutboundProxy) {
-      workerConfig.globalOutbound = ctx.exports.OutboundProxy({ props: { taskId } });
-    }
-    return workerConfig;
-  });
+  return env.LOADER.get(cacheKey, () => buildDynamicWorkerConfig(taskId, spec, env, ctx));
 }
 
 /**
@@ -500,7 +505,17 @@ export default {
         }
       }
 
-      const worker = loadDynamicWorker(taskId, spec, env, ctx);
+      let worker;
+      if (spec.uncachedIsolate === true && !(spec.durableObjects?.length > 0)) {
+        const config = await buildDynamicWorkerConfig(taskId, spec, env, ctx);
+        // The route may have been deleted or replaced during the bundle read.
+        if (registry.get(taskId) !== spec) {
+          return new Response("worker route changed", { status: 503 });
+        }
+        worker = env.LOADER.load(config);
+      } else {
+        worker = loadDynamicWorker(taskId, spec, env, ctx);
+      }
       const resp = await worker.getEntrypoint().fetch(forwardedReq);
       emitLog(taskId, "info", `${request.method} ${url.pathname} -> ${resp.status}`);
       return resp;
