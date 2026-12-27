@@ -256,7 +256,8 @@ mod imp {
                 publisher,
                 namespace: self.namespace.clone(),
                 exit: self.exit.clone(),
-                isolate_memory_mb,
+                isolate_memory_mb: (cleanup_on_drop && isolate_memory_mb != 0)
+                    .then_some(isolate_memory_mb),
                 sandboxes: Arc::new(RwLock::new(HashMap::new())),
                 containers: Arc::new(RwLock::new(HashMap::new())),
             }
@@ -269,7 +270,7 @@ mod imp {
         publisher: Arc<RemotePublisher>,
         namespace: String,
         exit: Arc<ExitSignal>,
-        isolate_memory_mb: u64,
+        isolate_memory_mb: Option<u64>,
         sandboxes: Arc<RwLock<HashMap<String, SandboxEntry>>>,
         containers: Arc<RwLock<HashMap<String, ContainerMeta>>>,
     }
@@ -395,11 +396,13 @@ mod imp {
                         return Err(shim_err_to_ttrpc(err));
                     }
                 };
-                if snap.memory_limit_mb > self.isolate_memory_mb {
+                if let Some(isolate_limit_mb) = self.isolate_memory_mb
+                    && snap.memory_limit_mb > isolate_limit_mb
+                {
                     warn!(
                         task_id = %req.id,
                         requested_mb = snap.memory_limit_mb,
-                        isolate_limit_mb = self.isolate_memory_mb,
+                        isolate_limit_mb,
                         "Pod memory limit exceeds WORKERD_ISOLATE_MEMORY_MB; V8 isolate will still be capped by pool isolate limit"
                     );
                 }
