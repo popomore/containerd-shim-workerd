@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use http_body_util::BodyExt;
@@ -29,7 +29,10 @@ use crate::oci::bundle::{
 #[cfg(test)]
 use crate::runtime::logs::LogEntry;
 use crate::runtime::logs::LogRouter;
-use crate::runtime::memory::{IdleRecycleTracker, PoolMemoryPolicy, ProcessMemory};
+use crate::runtime::memory::{
+    IdleRecycleTracker, PoolMemoryPolicy, PoolMemorySnapshot, ProcessMemory,
+    clear_pool_memory_metrics,
+};
 
 const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -481,6 +484,11 @@ impl WorkerdProcessBackend {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 if !backend.is_process_alive().await {
+                    if backend.cleanup_runtime_dir_on_drop
+                        && let Err(err) = clear_pool_memory_metrics(&backend.runtime_dir).await
+                    {
+                        warn!(%err, "could not clear stale workerd pool metrics");
+                    }
                     let planned = backend.lifecycle.lock().await.draining_since.is_some();
                     if !planned {
                         warn!("workerd supervisor detected dead process; restarting workerd...");
@@ -516,7 +524,7 @@ impl WorkerdProcessBackend {
                     continue;
                 };
                 let memory = ProcessMemory::read(pid).await;
-                let idle = {
+                let (idle, possibly_registered) = {
                     let lifecycle = backend.lifecycle.lock().await;
                     if let Some(since) = lifecycle.draining_since {
                         warn!(
@@ -525,8 +533,29 @@ impl WorkerdProcessBackend {
                             "planned workerd shutdown still draining; new worker starts must retry"
                         );
                     }
-                    policy.recycle_rss_mib != 0 && backend.pool_confirmed_idle(&lifecycle).await
+                    (
+                        policy.recycle_rss_mib != 0
+                            && backend.pool_confirmed_idle(&lifecycle).await,
+                        lifecycle.possibly_registered.len(),
+                    )
                 };
+                if backend.cleanup_runtime_dir_on_drop {
+                    let shim_pid = std::process::id();
+                    let snapshot = PoolMemorySnapshot {
+                        child_pid: pid,
+                        shim_pid,
+                        child: memory,
+                        shim: ProcessMemory::read(shim_pid).await,
+                        possibly_registered,
+                        sampled_at_seconds: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs(),
+                    };
+                    if let Err(err) = snapshot.write(&backend.runtime_dir).await {
+                        warn!(%err, "could not publish workerd pool metrics");
+                    }
+                }
                 if let Some(sample) = memory {
                     info!(pid, rss_kib = sample.rss_kib, pss_kib = ?sample.pss_kib,
                         eligible_for_idle_recycle = idle, "workerd pool memory sample");

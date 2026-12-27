@@ -1,5 +1,6 @@
 //! Process memory telemetry and conservative idle-pool reclamation policy.
 
+use std::path::Path;
 use std::time::Duration;
 
 use tracing::warn;
@@ -65,6 +66,87 @@ impl ProcessMemory {
 
     pub fn above_mib(self, limit: u64) -> bool {
         limit != 0 && self.rss_kib / KIB_PER_MIB >= limit
+    }
+}
+
+/// One aggregate sample per shared runtime, never a per-isolate measurement.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PoolMemorySnapshot {
+    pub child_pid: u32,
+    pub shim_pid: u32,
+    pub child: Option<ProcessMemory>,
+    pub shim: Option<ProcessMemory>,
+    pub possibly_registered: usize,
+    pub sampled_at_seconds: u64,
+}
+
+pub(crate) const POOL_MEMORY_METRICS_FILE: &str = "pool-memory.prom";
+
+impl PoolMemorySnapshot {
+    fn render(self) -> String {
+        let mut output = String::new();
+        let processes = [
+            ("workerd", self.child_pid, self.child),
+            ("shim", self.shim_pid, self.shim),
+        ];
+        for (role, pid, _) in processes {
+            output.push_str(&format!(
+                "workerd_pool_process_pid{{role=\"{role}\"}} {pid}\n"
+            ));
+        }
+        for (role, _, memory) in processes {
+            output.push_str(&format!(
+                "workerd_pool_process_memory_sample_available{{role=\"{role}\"}} {}\n",
+                u8::from(memory.is_some())
+            ));
+        }
+        for (role, _, memory) in processes {
+            if let Some(memory) = memory {
+                output.push_str(&format!(
+                    "workerd_pool_process_resident_memory_bytes{{role=\"{role}\"}} {}\n",
+                    memory.rss_kib.saturating_mul(1024)
+                ));
+            }
+        }
+        for (role, _, memory) in processes {
+            if let Some(pss) = memory.and_then(|sample| sample.pss_kib) {
+                output.push_str(&format!(
+                    "workerd_pool_process_proportional_memory_bytes{{role=\"{role}\"}} {}\n",
+                    pss.saturating_mul(1024)
+                ));
+            }
+        }
+        if let (Some(child_pss), Some(shim_pss)) = (
+            self.child.and_then(|sample| sample.pss_kib),
+            self.shim.and_then(|sample| sample.pss_kib),
+        ) {
+            output.push_str(&format!(
+                "workerd_pool_proportional_memory_bytes {}\n",
+                child_pss.saturating_add(shim_pss).saturating_mul(1024)
+            ));
+        }
+        output.push_str(&format!(
+            "workerd_pool_possibly_registered_workers {}\nworkerd_pool_memory_sample_timestamp_seconds {}\n",
+            self.possibly_registered, self.sampled_at_seconds
+        ));
+        output
+    }
+
+    /// The embedded runtime directory is private to this shim and mode 0700.
+    /// Rename a complete sample so readers never see a partial exposition.
+    pub async fn write(self, runtime_dir: &Path) -> std::io::Result<()> {
+        let temporary = runtime_dir.join("pool-memory.prom.tmp");
+        let destination = runtime_dir.join(POOL_MEMORY_METRICS_FILE);
+        tokio::fs::write(&temporary, self.render()).await?;
+        tokio::fs::rename(&temporary, &destination).await
+    }
+}
+
+pub(crate) async fn clear_pool_memory_metrics(runtime_dir: &Path) -> std::io::Result<()> {
+    match tokio::fs::remove_file(runtime_dir.join(POOL_MEMORY_METRICS_FILE)).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -140,6 +222,57 @@ impl IdleRecycleTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pool_metrics_publish_actual_pss_only_and_clear_stale_samples() {
+        let dir = std::env::temp_dir().join(format!(
+            "workerd-memory-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let mut sample = PoolMemorySnapshot {
+            child_pid: 100,
+            shim_pid: 99,
+            child: Some(ProcessMemory {
+                rss_kib: 320,
+                pss_kib: Some(300),
+            }),
+            shim: Some(ProcessMemory {
+                rss_kib: 80,
+                pss_kib: Some(50),
+            }),
+            possibly_registered: 2,
+            sampled_at_seconds: 123,
+        };
+        sample.write(&dir).await.unwrap();
+        let path = dir.join(POOL_MEMORY_METRICS_FILE);
+        let text = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(text.contains("workerd_pool_proportional_memory_bytes 358400\n"));
+        assert!(text.contains("workerd_pool_possibly_registered_workers 2\n"));
+        assert!(text.contains("workerd_pool_memory_sample_timestamp_seconds 123\n"));
+        assert!(!dir.join("pool-memory.prom.tmp").exists());
+
+        sample.child = Some(ProcessMemory {
+            rss_kib: 1024,
+            pss_kib: None,
+        });
+        sample.shim = None;
+        sample.write(&dir).await.unwrap();
+        let text = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(
+            text.contains("workerd_pool_process_resident_memory_bytes{role=\"workerd\"} 1048576\n")
+        );
+        assert!(text.contains("workerd_pool_process_memory_sample_available{role=\"shim\"} 0\n"));
+        assert!(!text.contains("proportional_memory_bytes"));
+        clear_pool_memory_metrics(&dir).await.unwrap();
+        clear_pool_memory_metrics(&dir).await.unwrap();
+        assert!(!path.exists());
+        tokio::fs::remove_dir(&dir).await.unwrap();
+    }
 
     #[test]
     fn reads_rss_and_pss_without_confusing_virtual_memory() {
