@@ -111,19 +111,36 @@ impl TaskStore {
         let _ = self.events_tx.send(event);
     }
 
-    pub async fn total_allocated_memory_mb(&self) -> u64 {
-        let guard = self.inner.read().await;
-        guard
+    fn allocated_memory_mb(records: &HashMap<String, TaskRecord>) -> u64 {
+        records
             .values()
             .filter(|t| t.status != TaskStatus::Stopped)
-            .map(|t| t.meta.memory_limit_mb)
-            .sum()
+            .fold(0u64, |used, t| used.saturating_add(t.meta.memory_limit_mb))
     }
 
-    pub(crate) async fn insert(&self, record: TaskRecord) -> Result<TaskStateSnapshot> {
+    pub async fn total_allocated_memory_mb(&self) -> u64 {
+        let guard = self.inner.read().await;
+        Self::allocated_memory_mb(&guard)
+    }
+
+    /// Check the pool budget and reserve memory in one write-locked operation.
+    pub(crate) async fn insert(
+        &self,
+        record: TaskRecord,
+        budget_mb: u64,
+    ) -> Result<TaskStateSnapshot> {
         let mut guard = self.inner.write().await;
         if guard.contains_key(&record.id) {
             return Err(ShimError::TaskAlreadyExists(record.id));
+        }
+        if budget_mb != 0 && record.status != TaskStatus::Stopped {
+            let available_mb = budget_mb.saturating_sub(Self::allocated_memory_mb(&guard));
+            if record.meta.memory_limit_mb > available_mb {
+                return Err(ShimError::MemoryBudgetExceeded {
+                    requested_mb: record.meta.memory_limit_mb,
+                    available_mb,
+                });
+            }
         }
         let snap = record.snapshot();
         guard.insert(record.id.clone(), record);
@@ -234,10 +251,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_admission_cannot_oversubscribe_memory_budget() {
+        let store = TaskStore::new();
+        let start = Arc::new(tokio::sync::Barrier::new(17));
+        let mut handles = Vec::new();
+        for id in 0..16 {
+            let store = store.clone();
+            let start = start.clone();
+            handles.push(tokio::spawn(async move {
+                start.wait().await;
+                store
+                    .insert(make_record(&format!("t{id}"), 32, TaskStatus::Created), 64)
+                    .await
+            }));
+        }
+        start.wait().await;
+        let mut admitted = 0;
+        for handle in handles {
+            match handle.await.unwrap() {
+                Ok(_) => admitted += 1,
+                Err(ShimError::MemoryBudgetExceeded {
+                    requested_mb: 32,
+                    available_mb: 0,
+                }) => {}
+                Err(e) => panic!("unexpected admission result: {e}"),
+            }
+        }
+        assert_eq!(admitted, 2);
+        assert_eq!(store.total_allocated_memory_mb().await, 64);
+    }
+
+    #[tokio::test]
+    async fn memory_budget_handles_overflow_and_stopped_tasks() {
+        let store = TaskStore::new();
+        store
+            .insert(make_record("stopped", u64::MAX, TaskStatus::Stopped), 1)
+            .await
+            .unwrap();
+        store
+            .insert(make_record("huge", u64::MAX, TaskStatus::Created), u64::MAX)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .insert(make_record("extra", 1, TaskStatus::Created), u64::MAX)
+                .await,
+            Err(ShimError::MemoryBudgetExceeded {
+                requested_mb: 1,
+                available_mb: 0
+            })
+        ));
+        assert!(matches!(
+            store
+                .insert(make_record("huge", 1, TaskStatus::Created), u64::MAX)
+                .await,
+            Err(ShimError::TaskAlreadyExists(_))
+        ));
+        store.write_map().await.get_mut("huge").unwrap().status = TaskStatus::Stopped;
+        assert!(
+            store
+                .insert(make_record("extra", 1, TaskStatus::Created), 1)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
     async fn task_store_crud_memory_accounting_and_wait_edge_cases() {
         let store = TaskStore::default();
         let snap = store
-            .insert(make_record("t1", 32, TaskStatus::Running))
+            .insert(make_record("t1", 32, TaskStatus::Running), 0)
             .await
             .unwrap();
         assert_eq!(snap.id, "t1");
@@ -245,14 +328,14 @@ mod tests {
         // Duplicate insert must fail
         assert!(matches!(
             store
-                .insert(make_record("t1", 32, TaskStatus::Created))
+                .insert(make_record("t1", 32, TaskStatus::Created), 0)
                 .await,
             Err(ShimError::TaskAlreadyExists(_))
         ));
 
         // Stopped task must not count toward active memory
         store
-            .insert(make_record("t2", 64, TaskStatus::Stopped))
+            .insert(make_record("t2", 64, TaskStatus::Stopped), 0)
             .await
             .unwrap();
         assert_eq!(store.total_allocated_memory_mb().await, 32);

@@ -79,16 +79,6 @@ impl SharedShimEngine {
         let spec = load_oci_bundle(&bundle_path)?;
         let meta = TaskBundleMeta::from(&spec);
 
-        if self.config.pool_memory_budget_mb > 0 {
-            let used = self.tasks.total_allocated_memory_mb().await;
-            if used + meta.memory_limit_mb > self.config.pool_memory_budget_mb {
-                return Err(ShimError::MemoryBudgetExceeded {
-                    requested_mb: meta.memory_limit_mb,
-                    available_mb: self.config.pool_memory_budget_mb.saturating_sub(used),
-                });
-            }
-        }
-
         let (exit_tx, _exit_rx) = watch::channel(None);
         let record = TaskRecord {
             id: id.clone(),
@@ -102,7 +92,10 @@ impl SharedShimEngine {
             exit_tx,
         };
 
-        let snap = self.tasks.insert(record).await?;
+        let snap = self
+            .tasks
+            .insert(record, self.config.pool_memory_budget_mb)
+            .await?;
         self.logs.register_task(&id).await;
         self.tasks.emit(TaskEvent::Created { id });
         Ok(snap)
