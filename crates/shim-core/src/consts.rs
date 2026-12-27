@@ -25,6 +25,8 @@ pub mod env {
     pub const WORKERD_RUNTIME_DIR: &str = "WORKERD_RUNTIME_DIR";
     pub const WORKERD_R2_DIR: &str = "WORKERD_R2_DIR";
     pub const WORKERD_ISOLATE_MEMORY_MB: &str = "WORKERD_ISOLATE_MEMORY_MB";
+    pub const WORKERD_POOL_RSS_WARN_MB: &str = "WORKERD_POOL_RSS_WARN_MB";
+    pub const WORKERD_POOL_IDLE_RECYCLE_RSS_MB: &str = "WORKERD_POOL_IDLE_RECYCLE_RSS_MB";
     pub const WORKERD_POOL_MEMORY_BUDGET_MB: &str = "WORKERD_POOL_MEMORY_BUDGET_MB";
     pub const SHIM_CONTROL_TOKEN: &str = "SHIM_CONTROL_TOKEN";
     pub const PORT: &str = "PORT";
@@ -71,5 +73,7 @@ pub mod defaults {
     pub const CONTAINER_PORT: u16 = 8080;
     pub const TASK_MEMORY_LIMIT_MB: u64 = 32;
     pub const ISOLATE_MEMORY_MB: u64 = 128;
+    pub const POOL_RSS_WARN_MB: u64 = 768;
+    pub const POOL_MEMORY_SAMPLE_SECS: u64 = 30;
     pub const POOL_MEMORY_BUDGET_MB: u64 = 4096;
 }

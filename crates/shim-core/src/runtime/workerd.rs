@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::io::Read;
@@ -9,14 +9,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{error, info, warn};
 
 use crate::consts::{defaults, env as env_keys, protocol};
@@ -29,6 +29,7 @@ use crate::oci::bundle::{
 #[cfg(test)]
 use crate::runtime::logs::LogEntry;
 use crate::runtime::logs::LogRouter;
+use crate::runtime::memory::{IdleRecycleTracker, PoolMemoryPolicy, ProcessMemory};
 
 const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -165,6 +166,29 @@ pub struct WorkerdProcessConfig {
     pub cleanup_runtime_dir_on_drop: bool,
 }
 
+/// Conservative route ownership for the current process. An attempted registration
+/// is retained even on a transport error because the server may have committed it.
+#[derive(Default)]
+struct PoolLifecycle {
+    possibly_registered: BTreeSet<String>,
+    draining_since: Option<Instant>,
+}
+
+impl PoolLifecycle {
+    fn can_recycle(&self) -> bool {
+        self.possibly_registered.is_empty() && self.draining_since.is_none()
+    }
+
+    fn ensure_accepting(&self) -> Result<()> {
+        if self.draining_since.is_some() {
+            return Err(ShimError::Backend(
+                "workerd idle pool is draining; retry Start".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Real `workerd` process backend that spawns `workerd serve --experimental config.capnp`
 /// over a local Unix Domain Socket (`workerd.sock`) with native `AssetsService`, native
 /// `ClusterBucket` (`/workerd/r2.js`), `globalOutbound` (`outbound.sock`), and V8 per-isolate
@@ -175,7 +199,8 @@ pub struct WorkerdProcessBackend {
     control_token: String,
     isolate_memory_mb: u64,
     #[cfg(unix)]
-    client: UnixHttpClient,
+    client: RwLock<UnixHttpClient>,
+    lifecycle: Mutex<PoolLifecycle>,
     child: Arc<RwLock<Option<Child>>>,
     workerd_bin: PathBuf,
     config_capnp: PathBuf,
@@ -248,7 +273,8 @@ impl WorkerdProcessBackend {
             control_token: cfg.control_token,
             isolate_memory_mb: cfg.isolate_memory_mb,
             #[cfg(unix)]
-            client,
+            client: RwLock::new(client),
+            lifecycle: Mutex::new(PoolLifecycle::default()),
             child: Arc::new(RwLock::new(None)),
             workerd_bin: cfg.workerd_bin,
             config_capnp: cfg.config_capnp,
@@ -259,6 +285,23 @@ impl WorkerdProcessBackend {
     }
 
     pub async fn start(&self) -> Result<()> {
+        let mut lifecycle = self.lifecycle.lock().await;
+        {
+            let mut guard = self.child.write().await;
+            if let Some(child) = guard.as_mut()
+                && child.try_wait()?.is_none()
+            {
+                return Err(ShimError::Backend(
+                    "cannot start workerd while previous process is alive".into(),
+                ));
+            }
+            *guard = None;
+        }
+        // Never reuse a connection pool from the previous process.
+        #[cfg(unix)]
+        {
+            *self.client.write().await = build_unix_http_client(self.socket_path.clone());
+        }
         let _ = fs::remove_file(&self.socket_path);
         let mut cmd = Command::new(&self.workerd_bin);
         cmd.current_dir(&self.runtime_dir)
@@ -305,10 +348,20 @@ impl WorkerdProcessBackend {
 
         for _ in 0..30 {
             if self.health().await.unwrap_or(false) {
+                *lifecycle = PoolLifecycle::default();
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Only this newly spawned, not-yet-ready process may be killed here.
+        // This avoids a live but permanently unhealthy child blocking retries.
+        let mut guard = self.child.write().await;
+        if let Some(child) = guard.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            child.kill().await?;
+        }
+        *guard = None;
         Err(ShimError::Backend(
             "workerd did not become healthy in time".to_string(),
         ))
@@ -322,7 +375,7 @@ impl WorkerdProcessBackend {
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
-                error!("workerd process exited unexpectedly: {status}");
+                info!("workerd process exited: {status}");
                 false
             }
             Err(e) => {
@@ -332,6 +385,83 @@ impl WorkerdProcessBackend {
         }
     }
 
+    /// Check both our conservative route tracker and the dispatcher's authenticated
+    /// registry. The lifecycle lock serializes this check and SIGTERM with PUT/DELETE.
+    async fn pool_confirmed_idle(&self, lifecycle: &PoolLifecycle) -> bool {
+        if !lifecycle.can_recycle() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct RegistryHealth {
+                active_workers: usize,
+            }
+            let url = format!("{}{}", self.base_url, protocol::PATH_HEALTH);
+            let Ok(req) = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri(url)
+                .header("authorization", format!("Bearer {}", self.control_token))
+                .body(Body::empty())
+            else {
+                return false;
+            };
+            let client = self.client.read().await.clone();
+            let result = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, async {
+                let response = client.request(req).await.ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                let body = http_body_util::Limited::new(response.into_body(), 4096)
+                    .collect()
+                    .await
+                    .ok()?
+                    .to_bytes();
+                serde_json::from_slice::<RegistryHealth>(&body).ok()
+            })
+            .await;
+            matches!(result, Ok(Some(RegistryHealth { active_workers: 0 })))
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn request_idle_recycle(&self, expected_pid: u32) -> Result<bool> {
+        let mut lifecycle = self.lifecycle.lock().await;
+        if !self.pool_confirmed_idle(&lifecycle).await {
+            return Ok(false);
+        }
+        let mut guard = self.child.write().await;
+        let Some(child) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if child.id() != Some(expected_pid) || child.try_wait()?.is_some() {
+            return Ok(false);
+        }
+
+        // Keep the child handle and lifecycle lock while signalling. We never
+        // force-kill a draining pool or start another process on the same DO/R2 disk.
+        let pid = i32::try_from(expected_pid)
+            .map_err(|_| ShimError::Backend("invalid workerd PID".into()))?;
+        // SAFETY: pid belongs to our currently unreaped child, checked above.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        lifecycle.draining_since = Some(Instant::now());
+        info!(
+            pid,
+            "idle workerd memory recycle: graceful shutdown requested"
+        );
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn request_idle_recycle(&self, _expected_pid: u32) -> Result<bool> {
+        Ok(false)
+    }
+
     pub fn spawn_supervisor<F, Fut>(self: &Arc<Self>, on_restarted: F)
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -339,19 +469,88 @@ impl WorkerdProcessBackend {
     {
         let backend = Arc::clone(self);
         tokio::spawn(async move {
+            let mut policy = PoolMemoryPolicy::from_env();
+            // A custom capnp may contain independent workers invisible to the dispatcher.
+            if !backend.cleanup_runtime_dir_on_drop && policy.recycle_rss_mib != 0 {
+                warn!("idle recycle disabled for custom workerd config");
+                policy.recycle_rss_mib = 0;
+            }
+            let mut next_sample = Instant::now();
+            let mut tracker = IdleRecycleTracker::default();
+            let mut last_warning_pid = None;
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 if !backend.is_process_alive().await {
-                    warn!("workerd supervisor detected dead process; restarting workerd...");
+                    let planned = backend.lifecycle.lock().await.draining_since.is_some();
+                    if !planned {
+                        warn!("workerd supervisor detected dead process; restarting workerd...");
+                    }
                     match backend.start().await {
                         Ok(()) => {
-                            info!("workerd restarted successfully; invoking crash recovery");
-                            on_restarted().await;
+                            tracker.reset();
+                            last_warning_pid = None;
+                            next_sample = Instant::now();
+                            if planned {
+                                info!(
+                                    "idle workerd memory recycle complete; no worker routes to resync"
+                                );
+                            } else {
+                                info!("workerd restarted successfully; invoking crash recovery");
+                                on_restarted().await;
+                            }
                         }
                         Err(e) => {
                             error!("workerd restart failed: {e}; retrying in 1s");
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
+                    }
+                    continue;
+                }
+
+                if Instant::now() < next_sample {
+                    continue;
+                }
+                next_sample = Instant::now() + policy.sample_interval;
+                let Some(pid) = backend.child.read().await.as_ref().and_then(Child::id) else {
+                    tracker.reset();
+                    continue;
+                };
+                let memory = ProcessMemory::read(pid).await;
+                let idle = {
+                    let lifecycle = backend.lifecycle.lock().await;
+                    if let Some(since) = lifecycle.draining_since {
+                        warn!(
+                            pid,
+                            elapsed_secs = since.elapsed().as_secs(),
+                            "planned workerd shutdown still draining; new worker starts must retry"
+                        );
+                    }
+                    policy.recycle_rss_mib != 0 && backend.pool_confirmed_idle(&lifecycle).await
+                };
+                if let Some(sample) = memory {
+                    info!(pid, rss_kib = sample.rss_kib, pss_kib = ?sample.pss_kib,
+                        eligible_for_idle_recycle = idle, "workerd pool memory sample");
+                    if sample.above_mib(policy.warn_rss_mib) {
+                        if last_warning_pid != Some(pid) {
+                            warn!(
+                                pid,
+                                rss_kib = sample.rss_kib,
+                                threshold_mib = policy.warn_rss_mib,
+                                "workerd pool RSS exceeds warning threshold"
+                            );
+                            last_warning_pid = Some(pid);
+                        }
+                    } else {
+                        last_warning_pid = None;
+                    }
+                }
+                if tracker.observe(pid, memory, idle, policy.recycle_rss_mib) {
+                    match backend.request_idle_recycle(pid).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            info!(pid, "idle recycle deferred: pool no longer confirmed idle")
+                        }
+                        Err(e) => warn!(pid, "idle recycle failed: {e}"),
                     }
                 }
             }
@@ -387,7 +586,11 @@ impl WorkerdBackend for WorkerdProcessBackend {
                     .body(Body::from(body))
                     .map_err(|e| ShimError::Backend(e.to_string()))?;
 
-                let resp = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, self.client.request(req))
+                let mut lifecycle = self.lifecycle.lock().await;
+                lifecycle.ensure_accepting()?;
+                lifecycle.possibly_registered.insert(task_id.to_string());
+                let client = self.client.read().await.clone();
+                let resp = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, client.request(req))
                     .await
                     .map_err(|_| ShimError::Backend("register_worker timed out".to_string()))?
                     .map_err(|e| ShimError::Backend(e.to_string()))?;
@@ -424,7 +627,10 @@ impl WorkerdBackend for WorkerdProcessBackend {
                     .body(Body::empty())
                     .map_err(|e| ShimError::Backend(e.to_string()))?;
 
-                let resp = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, self.client.request(req))
+                let mut lifecycle = self.lifecycle.lock().await;
+                lifecycle.ensure_accepting()?;
+                let client = self.client.read().await.clone();
+                let resp = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, client.request(req))
                     .await
                     .map_err(|_| ShimError::Backend("evict_worker timed out".to_string()))?
                     .map_err(|e| ShimError::Backend(e.to_string()))?;
@@ -435,6 +641,7 @@ impl WorkerdBackend for WorkerdProcessBackend {
                         resp.status()
                     )));
                 }
+                lifecycle.possibly_registered.remove(task_id);
                 Ok(())
             }
         })
@@ -457,8 +664,8 @@ impl WorkerdBackend for WorkerdProcessBackend {
                 else {
                     return Ok(false);
                 };
-                let resp =
-                    tokio::time::timeout(CONTROL_PLANE_TIMEOUT, self.client.request(req)).await;
+                let client = self.client.read().await.clone();
+                let resp = tokio::time::timeout(CONTROL_PLANE_TIMEOUT, client.request(req)).await;
                 Ok(matches!(resp, Ok(Ok(r)) if r.status().is_success()))
             }
         })
@@ -496,8 +703,8 @@ impl WorkerdBackend for WorkerdProcessBackend {
                     .body(req.body)
                     .map_err(|e| ShimError::Backend(e.to_string()))?;
 
-                let resp = self
-                    .client
+                let client = self.client.read().await.clone();
+                let resp = client
                     .request(upstream_req)
                     .await
                     .map_err(|e| ShimError::Backend(e.to_string()))?;
@@ -677,6 +884,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn pool_lifecycle_refuses_recycle_with_unresolved_or_active_routes() {
+        let mut lifecycle = PoolLifecycle::default();
+        assert!(lifecycle.can_recycle());
+        lifecycle.possibly_registered.insert("pod-a".into());
+        assert!(!lifecycle.can_recycle());
+        lifecycle.possibly_registered.remove("pod-a");
+        assert!(lifecycle.can_recycle());
+        lifecycle.draining_since = Some(Instant::now());
+        assert!(!lifecycle.can_recycle());
+        assert!(lifecycle.ensure_accepting().is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn workerd_process_backend_control_and_data_plane_over_uds() {
@@ -686,8 +906,26 @@ mod tests {
         let sock_path = dir.join(defaults::WORKERD_SOCKET_NAME);
         let uds = tokio::net::UnixListener::bind(&sock_path).unwrap();
 
+        let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let health_workers = Arc::clone(&active_workers);
         let app = Router::new()
-            .route(protocol::PATH_HEALTH, get(|| async { StatusCode::OK }))
+            .route(
+                protocol::PATH_HEALTH,
+                get(move |req: Request| async move {
+                    if req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        != Some("Bearer tok-123")
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    axum::Json(serde_json::json!({
+                        "activeWorkers": health_workers.load(std::sync::atomic::Ordering::Relaxed)
+                    }))
+                    .into_response()
+                }),
+            )
             .route(
                 "/_shim/workers/{id}",
                 any(|req: Request| async move {
@@ -753,6 +991,19 @@ mod tests {
             Some(sock_path.as_path())
         );
         assert!(backend.health().await.unwrap());
+        assert!(
+            backend
+                .pool_confirmed_idle(&*backend.lifecycle.lock().await)
+                .await
+        );
+
+        active_workers.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            !backend
+                .pool_confirmed_idle(&*backend.lifecycle.lock().await)
+                .await
+        );
+        active_workers.store(0, std::sync::atomic::Ordering::Relaxed);
 
         let reg = WorkerRegistration {
             generation: 1,
@@ -771,6 +1022,11 @@ mod tests {
             durable_objects: vec![],
         };
         backend.register_worker("pod-a", reg).await.unwrap();
+        assert!(
+            !backend
+                .pool_confirmed_idle(&*backend.lifecycle.lock().await)
+                .await
+        );
 
         // Data-plane preserves Host and sets x-workerd-task-id
         let resp = backend
@@ -822,5 +1078,39 @@ mod tests {
         assert!(!dir.join(defaults::ASSETS_DIR_NAME).join("pod-a").exists());
 
         backend.evict_worker("pod-a").await.unwrap();
+        assert!(
+            backend
+                .pool_confirmed_idle(&*backend.lifecycle.lock().await)
+                .await
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let child = Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            *backend.child.write().await = Some(child);
+            assert!(backend.start().await.is_err()); // refuses duplicate child
+            assert_eq!(
+                backend.child.read().await.as_ref().and_then(Child::id),
+                Some(pid)
+            );
+            active_workers.store(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(!backend.request_idle_recycle(pid).await.unwrap());
+            active_workers.store(0, std::sync::atomic::Ordering::Relaxed);
+            assert!(!backend.request_idle_recycle(pid + 1).await.unwrap());
+            assert!(backend.request_idle_recycle(pid).await.unwrap());
+            assert!(backend.lifecycle.lock().await.ensure_accepting().is_err());
+            let mut guard = backend.child.write().await;
+            let status =
+                tokio::time::timeout(Duration::from_secs(5), guard.as_mut().unwrap().wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+        }
     }
 }
