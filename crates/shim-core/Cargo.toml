@@ -26,5 +26,5 @@ tower-service.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

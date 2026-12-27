@@ -7,6 +7,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{RwLock, mpsc};
 
 const MAX_LINES_PER_TASK: usize = 512;
+const MAX_LINE_BYTES: usize = 16 * 1024;
+const FIFO_QUEUE_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -27,8 +29,15 @@ struct RawShimLog {
 
 #[derive(Debug)]
 struct TaskFifos {
-    stdout: Option<mpsc::UnboundedSender<String>>,
-    stderr: Option<mpsc::UnboundedSender<String>>,
+    stdout: Option<mpsc::Sender<String>>,
+    stderr: Option<mpsc::Sender<String>>,
+    dropped: u64,
+}
+
+#[derive(Debug, Default)]
+struct TaskLogs {
+    buffer: VecDeque<LogEntry>,
+    fifos: Option<TaskFifos>,
 }
 
 /// Demultiplexes structured logs emitted by shared `workerd` processes into
@@ -38,13 +47,21 @@ struct TaskFifos {
 /// logger wraps each FIFO line with `<timestamp> stdout|stderr F <line>`.
 #[derive(Debug, Default, Clone)]
 pub struct LogRouter {
-    buffers: Arc<RwLock<HashMap<String, VecDeque<LogEntry>>>>,
-    sinks: Arc<RwLock<HashMap<String, TaskFifos>>>,
+    tasks: Arc<RwLock<HashMap<String, TaskLogs>>>,
 }
 
 impl LogRouter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers a live task before workerd can emit its logs.
+    pub async fn register_task(&self, task_id: &str) {
+        self.tasks
+            .write()
+            .await
+            .entry(task_id.to_string())
+            .or_default();
     }
 
     /// Attaches containerd CRI `stdout` and `stderr` FIFO paths for a task.
@@ -54,6 +71,10 @@ impl LogRouter {
         stdout_path: Option<PathBuf>,
         stderr_path: Option<PathBuf>,
     ) {
+        let mut guard = self.tasks.write().await;
+        let Some(task) = guard.get_mut(&task_id) else {
+            return;
+        };
         let stdout = stdout_path
             .filter(|p| !p.as_os_str().is_empty())
             .map(spawn_fifo_writer);
@@ -62,10 +83,11 @@ impl LogRouter {
             .map(spawn_fifo_writer);
 
         if stdout.is_some() || stderr.is_some() {
-            self.sinks
-                .write()
-                .await
-                .insert(task_id, TaskFifos { stdout, stderr });
+            task.fifos = Some(TaskFifos {
+                stdout,
+                stderr,
+                dropped: 0,
+            });
         }
     }
 
@@ -87,33 +109,44 @@ impl LogRouter {
         false
     }
 
-    pub async fn push(&self, entry: LogEntry) {
-        let raw_line = format!("{}\n", entry.msg);
-        if let Some(fifos) = self.sinks.read().await.get(&entry.task_id) {
+    pub async fn push(&self, mut entry: LogEntry) {
+        let mut guard = self.tasks.write().await;
+        // A log already in flight after Delete must not resurrect task state.
+        let Some(task) = guard.get_mut(&entry.task_id) else {
+            return;
+        };
+        truncate_utf8(&mut entry.msg, MAX_LINE_BYTES);
+        truncate_utf8(&mut entry.level, 64);
+        truncate_utf8(&mut entry.ts, 128);
+        if let Some(fifos) = &mut task.fifos {
             let is_err = matches!(entry.level.as_str(), "error" | "warn");
             let target = if is_err {
                 fifos.stderr.as_ref().or(fifos.stdout.as_ref())
             } else {
                 fifos.stdout.as_ref()
             };
-            if let Some(tx) = target {
-                let _ = tx.send(raw_line);
+            if let Some(tx) = target
+                && tx.try_send(format!("{}\n", entry.msg)).is_err()
+            {
+                fifos.dropped = fifos.dropped.saturating_add(1);
+                if fifos.dropped.is_power_of_two() {
+                    tracing::warn!(task_id = %entry.task_id, dropped = fifos.dropped,
+                        "CRI log sink unavailable or full; retaining recent logs in ring buffer");
+                }
             }
         }
-
-        let mut guard = self.buffers.write().await;
-        let q = guard.entry(entry.task_id.clone()).or_default();
-        if q.len() >= MAX_LINES_PER_TASK {
-            q.pop_front();
+        if task.buffer.len() >= MAX_LINES_PER_TASK {
+            task.buffer.pop_front();
         }
-        q.push_back(entry);
+        task.buffer.push_back(entry);
     }
 
     pub async fn tail(&self, task_id: &str, limit: usize) -> Vec<LogEntry> {
-        let guard = self.buffers.read().await;
-        let Some(q) = guard.get(task_id) else {
+        let guard = self.tasks.read().await;
+        let Some(task) = guard.get(task_id) else {
             return Vec::new();
         };
+        let q = &task.buffer;
         let skip = q.len().saturating_sub(limit);
         q.iter().skip(skip).cloned().collect()
     }
@@ -122,33 +155,82 @@ impl LogRouter {
     /// observes EOF immediately during `StopContainer`, while keeping the in-memory
     /// ring buffer until `remove_task`.
     pub async fn close_fifos(&self, task_id: &str) {
-        self.sinks.write().await.remove(task_id);
+        if let Some(task) = self.tasks.write().await.get_mut(task_id) {
+            task.fifos = None;
+        }
     }
 
     pub async fn remove_task(&self, task_id: &str) {
-        self.sinks.write().await.remove(task_id);
-        self.buffers.write().await.remove(task_id);
+        self.tasks.write().await.remove(task_id);
     }
 }
 
-fn spawn_fifo_writer(fifo_path: PathBuf) -> mpsc::UnboundedSender<String> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        let Ok(mut f) = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&fifo_path)
-            .await
-        else {
-            return;
-        };
-        while let Some(line) = rx.recv().await {
-            if f.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = f.flush().await;
+// shrink_to_fit is important: merely truncating a String retains its
+// original allocation (which can be much larger than MAX_LINE_BYTES).
+fn truncate_utf8(value: &mut String, max: usize) {
+    if value.len() > max {
+        let mut end = max;
+        while !value.is_char_boundary(end) {
+            end -= 1;
         }
-    });
+        value.truncate(end);
+        value.shrink_to_fit();
+    }
+}
+
+fn spawn_fifo_writer(fifo_path: PathBuf) -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>(FIFO_QUEUE_CAPACITY);
+    tokio::spawn(run_fifo_writer(fifo_path, rx));
     tx
+}
+
+async fn run_fifo_writer(fifo_path: PathBuf, mut rx: mpsc::Receiver<String>) {
+    // CRI paths on Unix are named pipes. Opening them through tokio::fs
+    // can block a blocking-pool thread forever when the reader disappears.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::metadata(&fifo_path)
+            && meta.file_type().is_fifo()
+        {
+            loop {
+                match tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo_path) {
+                    Ok(f) => {
+                        drain_writer(f, &mut rx).await;
+                        return;
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) && !rx.is_closed() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+    let Ok(f) = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo_path)
+        .await
+    else {
+        return;
+    };
+    drain_writer(f, &mut rx).await;
+}
+
+async fn drain_writer<W: tokio::io::AsyncWrite + Unpin>(mut f: W, rx: &mut mpsc::Receiver<String>) {
+    while let Some(line) = rx.recv().await {
+        // A permanently stalled reader must not retain a writer and its queue
+        // after task removal. Healthy readers continue to receive logs normally.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            f.write_all(line.as_bytes()).await?;
+            f.flush().await
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!("CRI log writer stalled or failed; closing sink");
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +247,7 @@ mod tests {
         std::fs::write(&stderr_path, "").unwrap();
 
         let router = LogRouter::new();
+        router.register_task("task-1").await;
         router
             .attach_fifos(
                 "task-1".to_string(),
@@ -232,6 +315,115 @@ mod tests {
 
         router.remove_task("task-1").await;
         assert!(router.tail("task-1", 10).await.is_empty());
+        assert!(
+            router
+                .ingest_line(
+                    r#"{"__shim_log":true,"task_id":"task-1","level":"info","ts":"t","msg":"late"}"#
+                )
+                .await
+        );
+        assert!(router.tail("task-1", 10).await.is_empty());
+        assert!(router.tasks.read().await.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slow_fifo_is_bounded_and_large_records_are_truncated() {
+        let router = LogRouter::new();
+        router.register_task("slow").await;
+        let (tx, mut rx) = mpsc::channel(FIFO_QUEUE_CAPACITY);
+        router.tasks.write().await.get_mut("slow").unwrap().fifos = Some(TaskFifos {
+            stdout: Some(tx),
+            stderr: None,
+            dropped: 0,
+        });
+        for _ in 0..(FIFO_QUEUE_CAPACITY + 20) {
+            router
+                .push(LogEntry {
+                    task_id: "slow".into(),
+                    level: "info".into(),
+                    ts: "t".into(),
+                    msg: "界".repeat(MAX_LINE_BYTES),
+                })
+                .await;
+        }
+        assert_eq!(rx.len(), FIFO_QUEUE_CAPACITY);
+        let task = router.tasks.read().await;
+        assert_eq!(task["slow"].fifos.as_ref().unwrap().dropped, 20);
+        let last = task["slow"].buffer.back().unwrap();
+        assert!(last.msg.len() <= MAX_LINE_BYTES);
+        assert!(last.msg.capacity() <= MAX_LINE_BYTES);
+        drop(task);
+        assert!(rx.try_recv().unwrap().len() <= MAX_LINE_BYTES + 1);
+        router.remove_task("slow").await;
+        assert!(router.tasks.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stalled_writer_exits_instead_of_retaining_queue() {
+        let (writer, _reader) = tokio::io::duplex(1);
+        let (tx, mut rx) = mpsc::channel(FIFO_QUEUE_CAPACITY);
+        tx.send("blocked".into()).await.unwrap();
+        let task = tokio::spawn(async move { drain_writer(writer, &mut rx).await });
+        tokio::time::timeout(std::time::Duration::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tx.is_closed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fifo_without_reader_does_not_block_shutdown() {
+        let path = std::env::temp_dir().join(format!("shim-no-reader-{}", std::process::id()));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = mpsc::channel(FIFO_QUEUE_CAPACITY);
+        let writer = tokio::spawn(run_fifo_writer(path.clone(), rx));
+        tx.send("hello".into()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fifo_opens_when_reader_arrives_and_flushes() {
+        let path = std::env::temp_dir().join(format!("shim-reader-{}", std::process::id()));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let tx = spawn_fifo_writer(path.clone());
+        tx.send("hello\n".into()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut reader = tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(&path)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut bytes = [0; 6];
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            reader.read_exact(&mut bytes),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&bytes, b"hello\n");
+        drop(tx);
+        std::fs::remove_file(path).unwrap();
     }
 }

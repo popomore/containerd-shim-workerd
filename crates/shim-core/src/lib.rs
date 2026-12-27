@@ -103,6 +103,7 @@ impl SharedShimEngine {
         };
 
         let snap = self.tasks.insert(record).await?;
+        self.logs.register_task(&id).await;
         self.tasks.emit(TaskEvent::Created { id });
         Ok(snap)
     }
